@@ -4338,6 +4338,91 @@ function niftiFileUrl(file) {
   return absoluteUrl(raw);
 }
 
+// 轴对齐 affine 兜底。
+// 现象：体数据能解析、层数/元数据都对，但 Axial/MPR/3D 全黑；把 affine 稍微转一点
+// （哪怕 1e-6 rad）就正常。cornerstone 5.x 在“切片方向正好是世界轴”时会渲染不出
+// 任何像素（只做面内旋转或单轴倾斜都不行，必须是真正的三维旋转）。
+// 处理：sform 的 3x3 严格对角时，乘一个绕 (1,1,1)/√3 的 2e-3 rad 旋转。这是等距
+// 变换：体素数据、图上距离/角度、层位置都不变，只有世界坐标朝向偏 0.11°
+//（200mm 半径处约 0.4mm）。已有旋转的 affine 原样不动。上游修好后可整段删掉。
+function nudgeAxisAlignedNiftiAffine(buffer) {
+  try {
+    if (!buffer || buffer.byteLength < 352 + 12) return false;
+    const view = new DataView(buffer);
+    // NIfTI-1 magic "n+1\0"，头 348 字节
+    if (view.getUint8(344) !== 110 || view.getUint8(345) !== 43
+        || view.getUint8(346) !== 49 || view.getUint8(347) !== 0) return false;
+    const sformCode = view.getInt16(254, true);
+    if (sformCode < 1) return false;   // 只有 sform 才能安全改写
+    const rows = [];
+    for (let r = 0; r < 3; r += 1) {
+      rows.push([
+        view.getFloat32(280 + (r * 4) * 4, true),
+        view.getFloat32(280 + (r * 4 + 1) * 4, true),
+        view.getFloat32(280 + (r * 4 + 2) * 4, true),
+      ]);
+    }
+    let axisAligned = true;
+    for (let i = 0; i < 3 && axisAligned; i += 1) {
+      for (let j = 0; j < 3; j += 1) {
+        if (i !== j && Math.abs(rows[i][j]) > 1e-6) { axisAligned = false; break; }
+      }
+    }
+    if (!axisAligned) return false;
+
+    const theta = 2e-3;
+    const c = Math.cos(theta);
+    const s = Math.sin(theta) / Math.sqrt(3);
+    const u = (1 - c) / 3;
+    const R = [
+      [c + u, u - s, u + s],
+      [u + s, c + u, u - s],
+      [u - s, u + s, c + u],
+    ];
+    for (let i = 0; i < 3; i += 1) {
+      const rotated = [0, 0, 0];
+      for (let j = 0; j < 3; j += 1) {
+        rotated[j] = R[i][0] * rows[0][j] + R[i][1] * rows[1][j] + R[i][2] * rows[2][j];
+      }
+      console.log('[MedViewer] axis-aligned affine nudged, row', i, rotated.map((v) => v.toFixed(6)).join(','));
+      for (let j = 0; j < 3; j += 1) {
+        view.setFloat32(280 + (i * 4 + j) * 4, rotated[j], true);
+      }
+    }
+    // qform 优先级更高时，把它降成和 sform 同级，保证上面的 srow 生效
+    const qformCode = view.getInt16(252, true);
+    if (qformCode > sformCode) view.setInt16(252, 1, true);
+    return true;
+  } catch (error) {
+    console.warn('[MedViewer] affine nudge failed:', error?.message || error);
+    return false;
+  }
+}
+
+// 宿主给的体数据地址一律先整份取回做成 blob，再交给 NIfTI 加载器。
+// 原因：加载器解析头信息时会发 Range 请求，而 .nii.gz 是 gzip 流——只取前
+// 几百字节是截断的流，解压直接 "unexpected EOF"。整份取回后按本地文件处理。
+async function fetchVolumeObjectUrl(url) {
+  const target = absoluteUrl(url || '');
+  if (!target) throw new Error('体数据地址为空');
+  const response = await fetch(target, { cache: 'no-store' });
+  if (!response.ok) throw new Error(`读取影像失败 (${response.status})`);
+  let blob = await response.blob();
+  // cornerstone 的 NIfTI 加载器用 URL 后缀（.gz）判断要不要解压，而宿主的地址是
+  // /api/medical/file?...，它会把 gzip 当裸 NIfTI 读，报 “unexpected EOF”。
+  // 这里自己按魔数解压，交给它一个未压缩的 blob（URL 不以 .gz 结尾，正好对应）。
+  const magic = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+  let buffer = await blob.arrayBuffer();
+  if (magic[0] === 0x1f && magic[1] === 0x8b
+      && typeof DecompressionStream !== 'undefined') {
+    buffer = await new Response(
+      new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))
+    ).arrayBuffer();
+  }
+  nudgeAxisAlignedNiftiAffine(buffer);
+  return URL.createObjectURL(new Blob([buffer], { type: 'application/octet-stream' }));
+}
+
 function npyDescrSize(code) {
   if (/^[bBiOuU]1$/.test(code) || code === 'b1') return 1;
   if (/^[iuf]2$/i.test(code)) return 2;
@@ -4898,7 +4983,7 @@ function mghToNiftiBytes(decompressed) {
   view.setInt16(254, 1, true);                  // sform_code: scanner anat
   const srow = mghSrow(h);
   for (let i = 0; i < 12; i += 1) view.setFloat32(280 + i * 4, srow[i], true);
-  out.set([110, 43, 49, 0], 344);               // magic "n+1 "
+  out.set([110, 43, 49, 0], 344);               // magic "n+1\\0"
 
   // MGH 是大端，NIfTI 这里写成小端：逐元素反转
   const src = new DataView(decompressed.buffer, decompressed.byteOffset, decompressed.byteLength);
@@ -4958,7 +5043,17 @@ async function loadNiftiFile(file) {
 
   // MGZ 不是 NIfTI，必须转码后走 blob；置空 hostUrl 让下面的清理逻辑按本地 blob 处理
   const hostUrl = isMgzFile(file) ? '' : niftiFileUrl(file);
-  const objectUrl = hostUrl || await createLocalNiftiUrl(file);
+  let objectUrl = hostUrl;
+  if (objectUrl && /^https?:/i.test(objectUrl)) {
+    // 整份取回：加载器解析头信息时会发 Range，gzip 被截断会 “unexpected EOF”
+    try {
+      objectUrl = await fetchVolumeObjectUrl(objectUrl);
+    } catch (error) {
+      console.warn('[MedViewer] 体数据预取失败，回退直连 URL:', error?.message || error);
+      objectUrl = hostUrl;
+    }
+  }
+  if (!objectUrl) objectUrl = await createLocalNiftiUrl(file);
   if (!objectUrl) {
     throw new Error(`无法构造 NIfTI 地址: ${file?.name || ''}`);
   }

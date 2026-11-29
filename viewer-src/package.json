@@ -9,11 +9,11 @@
     "serve": "node server.js 3021"
   },
   "dependencies": {
-    "@cornerstonejs/core": "^5.6.2",
-    "@cornerstonejs/dicom-image-loader": "^5.6.2",
+    "@cornerstonejs/core": "^5.22.1",
+    "@cornerstonejs/dicom-image-loader": "^5.22.1",
     "@cornerstonejs/metadata": "^5.6.2",
-    "@cornerstonejs/nifti-volume-loader": "5.6.7",
-    "@cornerstonejs/tools": "^5.6.2",
+    "@cornerstonejs/nifti-volume-loader": "^5.22.1",
+    "@cornerstonejs/tools": "^5.22.1",
     "@kitware/vtk.js": "^36.4.1",
     "dicom-parser": "^1.8.21",
     "events": "^3.3.0",
