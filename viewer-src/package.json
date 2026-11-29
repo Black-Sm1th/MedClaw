@@ -1,0 +1,31 @@
+{
+  "name": "medclaw-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "阅片台（Cornerstone3D 四视图 / MPR + 3D）前端工程。源码在 2026-11-24 build/ 被清空后由 ZCode 会话库恢复，见 README.md。",
+  "scripts": {
+    "build": "webpack --mode production --config webpack.config.js",
+    "dev": "webpack serve --mode development --config webpack.config.js",
+    "serve": "node server.js 3021"
+  },
+  "dependencies": {
+    "@cornerstonejs/core": "^5.6.2",
+    "@cornerstonejs/dicom-image-loader": "^5.6.2",
+    "@cornerstonejs/metadata": "^5.6.2",
+    "@cornerstonejs/nifti-volume-loader": "5.6.7",
+    "@cornerstonejs/tools": "^5.6.2",
+    "@kitware/vtk.js": "^36.4.1",
+    "dicom-parser": "^1.8.21",
+    "events": "^3.3.0",
+    "gl-matrix": "3.4.3"
+  },
+  "devDependencies": {
+    "copy-webpack-plugin": "^12.0.0",
+    "css-loader": "^6.9.0",
+    "html-webpack-plugin": "^5.6.0",
+    "node-polyfill-webpack-plugin": "^4.0.0",
+    "style-loader": "^3.3.0",
+    "webpack": "^5.90.0",
+    "webpack-cli": "^5.1.0"
+  }
+}

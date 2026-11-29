@@ -1,0 +1,67 @@
+const path = require('path');
+const HtmlWebpackPlugin = require('html-webpack-plugin');
+const CopyWebpackPlugin = require('copy-webpack-plugin');
+const NodePolyfillPlugin = require('node-polyfill-webpack-plugin');
+
+module.exports = (env, argv) => {
+  const dev = (argv && argv.mode) === 'development';
+  return {
+    entry: './src/main.js',
+    // Qt 5.15 WebEngine 是 Chromium 87，按 es2017 让 terser 至少别输出更新的语法。
+    target: ['web', 'es2017'],
+    output: {
+      path: path.resolve(__dirname, 'dist'),
+      filename: 'bundle.[contenthash:8].js',
+      clean: true,
+      publicPath: '/',
+    },
+    resolve: {
+      extensions: ['.js'],
+      fallback: {
+        events: require.resolve('events/'),
+      },
+    },
+    module: {
+      rules: [
+        { test: /\.css$/, use: ['style-loader', 'css-loader'] },
+        { test: /\.wasm$/, type: 'asset/resource' },
+      ],
+    },
+    plugins: [
+      new NodePolyfillPlugin({
+        includeAliases: ['events', 'fs', 'path', 'stream', 'buffer', 'util', 'crypto'],
+      }),
+      new HtmlWebpackPlugin({ template: './index.html' }),
+      new CopyWebpackPlugin({
+        patterns: [
+          {
+            from: 'node_modules/@cornerstonejs/dicom-image-loader/dist/esm/decodeImageFrameWorker.js',
+            to: 'workers/[name][ext]',
+          },
+          {
+            from: 'node_modules/@cornerstonejs/dicom-image-loader/dist/esm/shared',
+            to: 'workers/shared',
+          },
+          {
+            from: 'node_modules/@cornerstonejs/dicom-image-loader/dist/esm/codecs',
+            to: 'workers/codecs',
+          },
+        ],
+      }),
+    ],
+    devServer: {
+      host: '0.0.0.0',
+      port: 3021,
+      open: false,
+      hot: false,
+      allowedHosts: 'all',
+      headers: {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+      },
+      client: { overlay: false, webSocketURL: 'auto://0.0.0.0:0/ws' },
+    },
+    devtool: dev ? 'eval-cheap-source-map' : false,
+    performance: { hints: false },
+  };
+};
