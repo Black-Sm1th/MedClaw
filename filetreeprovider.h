@@ -30,6 +30,12 @@ public:
     /// 批量 describe：拖入多个文件/文件夹时一次问清楚，避免 N 次往返。
     Q_INVOKABLE QVariantList describeAll(const QStringList &paths);
 
+    /// 递归列出「体数据集合」目录里的体数据文件（.nii/.nii.gz/.mgz/.npy）。
+    /// 阅片台要按文件逐个打开这类目录：把一堆 NIfTI 当成一个 DICOM 序列交给
+    /// 查看器，页面会把它当成「底图 + 一堆掩膜」按体素拆器官，最后界面一片空白。
+    /// 目录里只要还有 DICOM，就返回空列表，交给 ViewerHost 按序列打开。
+    Q_INVOKABLE QVariantList listVolumeFiles(const QString &dirPath) const;
+
     /// 读一小段文本（预览用）。超过 maxBytes 直接拒绝，避免把大文件塞进 WebEngine。
     Q_INVOKABLE QVariantMap readText(const QString &path, int maxBytes);
 

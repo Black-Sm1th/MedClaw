@@ -1,11 +1,14 @@
 #include "filetreeprovider.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QRegularExpression>
 #include <QUrl>
 #include <QFileInfo>
 #include <QVector>
+
+#include <algorithm>
 
 FileTreeProvider::FileTreeProvider(QObject *parent)
     : QObject(parent)
@@ -124,8 +127,80 @@ QVariantMap FileTreeProvider::readText(const QString &path, int maxBytes)
     return result;
 }
 
-QVariantList FileTreeProvider::describeAll(const QStringList &paths)
+namespace {
+/// 和 MainViewController::localPathInfo 一样只看文件头，用于识别没有扩展名的 DICOM。
+bool looksLikeDicomObject(const QString &path)
 {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray header = file.read(132);
+    if (header.size() >= 132 && header.mid(128, 4) == QByteArrayLiteral("DICM"))
+        return true;
+    if (header.size() < 8)
+        return false;
+    const quint16 group = static_cast<quint8>(header.at(0))
+                          | (static_cast<quint16>(static_cast<quint8>(header.at(1))) << 8);
+    const quint16 element = static_cast<quint8>(header.at(2))
+                            | (static_cast<quint16>(static_cast<quint8>(header.at(3))) << 8);
+    if (group == 0 || group > 0x0020 || element == 0)
+        return false;
+    const bool explicitVr = header.at(4) >= 'A' && header.at(4) <= 'Z'
+                            && header.at(5) >= 'A' && header.at(5) <= 'Z';
+    const bool implicitVr = header.at(4) == 0 && header.at(5) == 0;
+    return explicitVr || implicitVr;
+}
+} // namespace
+
+QVariantList FileTreeProvider::listVolumeFiles(const QString &dirPath) const
+{
+    QVariantList result;
+    const QString root = normalize(dirPath);
+    const QFileInfo rootInfo(root);
+    if (root.isEmpty() || !rootInfo.exists() || !rootInfo.isDir())
+        return result;
+
+    QVector<QVariantMap> volumes;
+    QDirIterator iterator(root, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        const QString path = iterator.next();
+        const QFileInfo info(path);
+        const QString name = info.fileName().toLower();
+        // macOS 的资源分叉文件（._xxx.nii）不是影像
+        if (name.startsWith(QStringLiteral("._")))
+            continue;
+        if (name.endsWith(QStringLiteral(".nii.gz")) || name.endsWith(QStringLiteral(".nii"))
+            || name.endsWith(QStringLiteral(".mgz")) || name.endsWith(QStringLiteral(".npy"))) {
+            if (volumes.size() < 500) {
+                QVariantMap entry;
+                entry.insert(QStringLiteral("name"), info.fileName());
+                entry.insert(QStringLiteral("path"), info.absoluteFilePath());
+                volumes.append(entry);
+            }
+            continue;
+        }
+        const bool dicomName = name.endsWith(QStringLiteral(".dcm"))
+                               || name.endsWith(QStringLiteral(".dicom"))
+                               || name.endsWith(QStringLiteral(".ima"));
+        const bool noSuffix = info.suffix().isEmpty();
+        if (dicomName || (noSuffix && looksLikeDicomObject(path))) {
+            // 有 DICOM 的目录仍然按序列打开，不要拆成一个个体数据
+            return QVariantList();
+        }
+    }
+    std::sort(volumes.begin(), volumes.end(),
+              [](const QVariantMap &left, const QVariantMap &right) {
+                  return left.value(QStringLiteral("path")).toString().compare(
+                             right.value(QStringLiteral("path")).toString(),
+                             Qt::CaseInsensitive) < 0;
+              });
+    for (const QVariantMap &entry : volumes)
+        result.append(entry);
+    return result;
+}
+
+QVariantList FileTreeProvider::describeAll(const QStringList &paths){
     QVariantList list;
     list.reserve(paths.size());
     for (const QString &path : paths) {

@@ -1,4 +1,4 @@
-import QtQuick 2.15
+import QtQuick 6.8
 import QtQuick.Controls 2.15
 import QtQuick.Window 2.2
 import QtQuick.Dialogs
@@ -273,6 +273,10 @@ ApplicationWindow {
     // 而且窗口最小化再从任务栏还原后，Qt 会把这个状态丢掉：窗口还是满屏大小，
     // 但圆角遮罩、边框和按钮图标都退回“普通窗口”。所以自己记一份最大化状态和
     // 普通尺寸，最大化/还原、按钮图标、遮罩显隐都以它为准。
+    // 注意：窗口管理器也会绕过这两个函数直接最大化（Linux/GNOME 下，上次的窗口
+    // 尺寸接近工作区时启动就会被最大化；Alt+F10、拖到屏幕边缘同理）。这种状态下
+    // windowMaximized 还是 false，按钮图标、圆角边框、拖拽手柄就全跟真实状态对不上，
+    // 点一次「最大化」也不会有任何反应，所以 onVisibilityChanged 里要同步真实状态。
     property bool windowMaximized: false
     property rect windowedGeometry: Qt.rect(0, 0, 0, 0)
     property bool windowWasMinimized: false
@@ -321,6 +325,11 @@ ApplicationWindow {
     }
 
     onVisibilityChanged: function(vis) {
+        if (vis === Window.Maximized) {
+            // 窗口管理器自己最大化（启动时按上次尺寸自动最大化 / Alt+F10 / 贴边）：
+            // 跟真实状态对齐，图标与边框才不会错。
+            windowMaximized = true
+        }
         if (vis === Window.Minimized) {
             windowWasMinimized = true
             return
@@ -332,8 +341,12 @@ ApplicationWindow {
             maximizeReapplyTimer.restart()
             return
         }
-        if (vis === Window.Windowed && !windowMaximized)
+        if (vis === Window.Windowed) {
+            // 已经回到普通窗口（含窗口管理器取消最大化）：标记要一起清掉，
+            // 否则下一次点「最大化」会走 restoreWindow()，看着像点了没反应。
+            windowMaximized = false
             rememberWindowedGeometry()
+        }
     }
 
     Timer {
@@ -2882,6 +2895,11 @@ ApplicationWindow {
         anchors.left: parent.left
         anchors.top: parent.top
         color: Theme.sidebarBg
+        // 窗口圆角在 QML 里画（Linux 下不能给顶层窗口设 XShape 遮罩，见 main.cpp）
+        readonly property bool roundedCorners: !window.windowMaximized
+                                               && window.visibility !== Window.FullScreen
+        topLeftRadius: roundedCorners ? window.windowCornerRadius : 0
+        bottomLeftRadius: roundedCorners ? window.windowCornerRadius : 0
         clip: true
 
         Behavior on width {
@@ -3950,6 +3968,11 @@ ApplicationWindow {
         anchors.left: leftContainer.right
         anchors.right: parent.right
         color: Theme.windowBg
+        // 和 leftContainer 一样：窗口圆角画在 QML 侧
+        readonly property bool roundedCorners: !window.windowMaximized
+                                               && window.visibility !== Window.FullScreen
+        topRightRadius: roundedCorners ? window.windowCornerRadius : 0
+        bottomRightRadius: roundedCorners ? window.windowCornerRadius : 0
         Rectangle{
             id: rightTopPanel
             anchors.left: parent.left
@@ -4943,6 +4966,67 @@ ApplicationWindow {
                     return -1
                 }
 
+                /// 名字像掩膜/分割结果的体数据不适合先当底图打开
+                /// （先打开它只会看到一片标签色块），选底图时排到最后。
+                function medicalNameLooksLikeMask(name) {
+                    var stem = String(name || "").toLowerCase()
+                            .replace(/\.nii\.gz$|\.nii$|\.mgz$|\.npy$/, "")
+                    return /(^|[_\-\s])(mask|masks|seg|label|labels|labelmap|pred|prediction)([_\-\s]|$)/.test(stem)
+                            || /(分割|标签|掩膜|叠加|器官mask)$/.test(stem)
+                            || /supervoxel|cluster|overlay|_merge|_sm$/.test(stem)
+                }
+
+                /// 体数据文件夹里挑底图的优先级：越小越优先。
+                /// 先避开掩膜，再优先 T1/T2/CT 这类原始强度图，其余按顺序。
+                function medicalVolumeBaseScore(name) {
+                    var stem = String(name || "").toLowerCase()
+                    if (medicalNameLooksLikeMask(stem))
+                        return 90
+                    if (/(^|[_\-\s])(t1|t2|t1w|t2w|flair|dwi|dce|ct|mr|us|pet|img|image|anat|原图|底图)([_\-\s]|$)/.test(stem))
+                        return 0
+                    return 20
+                }
+
+                /// 一堆体数据（.nii/.nii.gz/.mgz/.npy）的文件夹：逐个加进阅片列表，
+                /// 先打开最像底图的一张，其余的在查看器顶部缩略图条里切换。
+                /// 直接把文件夹交给 ViewerHost 会被当成一个 DICOM 序列——页面为了
+                /// 拆分器官会把每个体数据按体素拆成 Mask，最后界面一片空白。
+                function openMedicalVolumeFolder(volumes) {
+                    var list = volumes || []
+                    var best = null
+                    var bestScore = Number.MAX_VALUE
+                    for (var i = 0; i < list.length; ++i) {
+                        var item = list[i] || ({})
+                        if (!String(item.path || ""))
+                            continue
+                        var score = medicalVolumeBaseScore(item.name)
+                        if (score < bestScore) {
+                            bestScore = score
+                            best = item
+                        }
+                    }
+                    // 倒序 remember：列表是 unshift 进去的，倒着记住才能保持排序
+                    for (var j = list.length - 1; j >= 0; --j) {
+                        var entry = list[j] || ({})
+                        var itemPath = String(entry.path || "")
+                        if (!itemPath)
+                            continue
+                        rememberMedicalPath(itemPath,
+                                            String(entry.name || itemPath.split("/").pop()))
+                    }
+                    if (!best)
+                        best = list[0] || ({})
+                    var target = String(best.path || "")
+                    if (!target)
+                        return
+                    console.log("[MedicalOpen] volume folder first=" + target
+                                + " files=" + list.length)
+                    openMedicalImageFile({ path: target,
+                                           name: String(best.name || target.split("/").pop()),
+                                           extension: fileExtension(target),
+                                           folder: false })
+                }
+
                 function openMedicalImageFile(file) {
                     var path = String((file && file.path) || "")
                     if (!path)
@@ -5176,6 +5260,17 @@ ApplicationWindow {
                                 + " ext=" + String((file && file.extension) || fileExtension(path))
                                 + " medical=" + medical)
                     if (medical) {
+                        // 体数据文件夹（一堆 .nii.gz/.npy，没有 DICOM）要逐个打开，
+                        // 不能整个交给查看器当序列处理——那样会把除底图以外的每个
+                        // 体数据都按体素拆成 Mask，几十个体数据一起拆就是几万个
+                        // Mask，界面直接卡死/一片空白。
+                        if (file.folder === true) {
+                            var volumeFiles = fileTreeProvider.listVolumeFiles(path) || []
+                            if (volumeFiles.length > 0) {
+                                openMedicalVolumeFolder(volumeFiles)
+                                return
+                            }
+                        }
                         openMedicalImageFile(file)
                         return
                     }

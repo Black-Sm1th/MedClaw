@@ -804,6 +804,24 @@ QStringList collectOverlayFromResults(const QFileInfo &info, QStringList *maskNa
     return files;
 }
 
+/// 目录里能交给阅片台的文件：体数据 / DICOM（含没有扩展名的 DICOM）。
+/// 以前这里把目录下所有文件都算进去，混杂的 csv/json/html 也会进 manifest，
+/// 查看器读到非影像条目就整块渲染不出来。
+bool isMedicalContentName(const QString &path)
+{
+    const QFileInfo info(path);
+    const QString name = info.fileName().toLower();
+    if (name.isEmpty() || name.startsWith(QStringLiteral("._")))
+        return false;
+    if (isVolumeName(name) || isH5Name(name) || isMolstarName(name) || isJbrowseName(name))
+        return true;
+    if (nameHasAnySuffix(name, {QStringLiteral(".dcm"), QStringLiteral(".dicom"),
+                                QStringLiteral(".ima")}))
+        return true;
+    // DICOM 经常没有扩展名：按文件头判断，别把同目录的 csv/json 也带进来
+    return info.suffix().isEmpty();
+}
+
 QStringList collectMedicalFiles(const QFileInfo &info)
 {
     QStringList files;
@@ -816,7 +834,10 @@ QStringList collectMedicalFiles(const QFileInfo &info)
         QDirIterator iterator(info.absoluteFilePath(), QDir::Files,
                               QDirIterator::Subdirectories);
         while (iterator.hasNext()) {
-            const QString path = normalizedMedicalPath(iterator.next());
+            const QString next = iterator.next();
+            if (!isMedicalContentName(next))
+                continue;
+            const QString path = normalizedMedicalPath(next);
             if (!path.isEmpty() && !files.contains(path, Qt::CaseInsensitive))
                 files.append(path);
         }
@@ -842,18 +863,83 @@ QStringList collectMedicalFiles(const QFileInfo &info)
     return files;
 }
 
+/// 分割/聚类/叠加这类派生物不是底图（先打开它只能看到一片标签色块）。
+bool looksLikeVolumeProductName(const QString &fileName)
+{
+    const QString stem = volumeStemName(fileName).toLower();
+    static const QRegularExpression re(
+        QStringLiteral("supervoxel|cluster|overlay|_merge|_sm$|叠加"));
+    return re.match(stem).hasMatch();
+}
+
+/// 原始强度图（T1/T2/CT/MR…）优先当底图。
+bool looksLikeVolumeImageName(const QString &fileName)
+{
+    const QString stem = volumeStemName(fileName).toLower();
+    static const QRegularExpression re(QStringLiteral(
+        "(^|[_-])(t1|t2|t1w|t2w|flair|dwi|dce|ct|mr|us|pet|img|image|anat|原图|底图)([_-]|$)"));
+    return re.match(stem).hasMatch();
+}
+
+/// 体数据目录只挂一张底图 + 同目录的掩膜兄弟；其余体数据由阅片台逐个打开。
+/// 页面会把除底图以外的每个体数据当成掩膜按体素拆器官，几十个文件能直接拆死。
+QStringList primaryVolumeFiles(const QStringList &files)
+{
+    QStringList volumes;
+    for (const QString &path : files) {
+        if (isVolumeName(QFileInfo(path).fileName()))
+            volumes.append(path);
+    }
+    if (volumes.isEmpty())
+        return files;
+
+    auto usableAsBase = [](const QString &path) {
+        const QString name = QFileInfo(path).fileName();
+        return !isNiftiMaskName(name) && !looksLikeVolumeProductName(name);
+    };
+    QString base;
+    for (const QString &path : volumes) {
+        if (usableAsBase(path) && looksLikeVolumeImageName(QFileInfo(path).fileName())) {
+            base = path;
+            break;
+        }
+    }
+    if (base.isEmpty()) {
+        for (const QString &path : volumes) {
+            if (usableAsBase(path)) {
+                base = path;
+                break;
+            }
+        }
+    }
+    if (base.isEmpty())
+        return QStringList{volumes.first()};
+    QStringList result{base};
+    const QString baseDir = QFileInfo(base).absolutePath();
+    for (const QString &path : volumes) {
+        if (path == base)
+            continue;
+        if (QFileInfo(path).absolutePath() == baseDir
+            && isNiftiMaskName(QFileInfo(path).fileName())) {
+            result.append(path);
+        }
+    }
+    return result;
+}
+
 QString directoryViewerMode(const QFileInfo &info)
 {
-    int dicom = 0, molstar = 0, jbrowse = 0, h5 = 0;
+    int dicom = 0, volume = 0, molstar = 0, jbrowse = 0, h5 = 0;
     QDirIterator iterator(info.absoluteFilePath(), QDir::Files, QDirIterator::Subdirectories);
     int seen = 0;
     while (iterator.hasNext() && seen < 400) {
         const QString name = QFileInfo(iterator.next()).fileName().toLower();
         ++seen;
         if (nameHasAnySuffix(name, {QStringLiteral(".dcm"), QStringLiteral(".dicom"),
-                                    QStringLiteral(".ima"), QStringLiteral(".nii"),
-                                    QStringLiteral(".nii.gz"), QStringLiteral(".mgz")}))
+                                    QStringLiteral(".ima")}))
             ++dicom;
+        else if (isVolumeName(name))
+            ++volume;
         else if (isMolstarName(name))
             ++molstar;
         else if (isJbrowseName(name))
@@ -861,12 +947,16 @@ QString directoryViewerMode(const QFileInfo &info)
         else if (isH5Name(name))
             ++h5;
     }
-    if (h5 > 0 && h5 >= dicom && h5 >= molstar && h5 >= jbrowse)
+    if (h5 > 0 && h5 >= dicom && h5 >= molstar && h5 >= jbrowse && h5 >= volume)
         return QStringLiteral("h5wasm");
-    if (jbrowse > 0 && jbrowse >= dicom && jbrowse >= molstar)
+    if (jbrowse > 0 && jbrowse >= dicom && jbrowse >= molstar && jbrowse >= volume)
         return QStringLiteral("jbrowse");
-    if (molstar > 0 && molstar >= dicom)
+    if (molstar > 0 && molstar >= dicom && molstar >= volume)
         return QStringLiteral("molstar");
+    // 没有 DICOM 只有体数据：按体数据打开。以前统一走「序列」，页面会把
+    // 除底图以外的每个体数据都当掩膜按体素拆器官，几十个文件直接拆不动。
+    if (dicom == 0 && volume > 0)
+        return QStringLiteral("volume");
     return QStringLiteral("series");
 }
 
@@ -1007,7 +1097,16 @@ QString ViewerHost::openMedicalImage(const QString &localPath)
     // (that pair is npy/nifti and would be served to <img>, which then fails).
     if (mode != QStringLiteral("raster"))
         overlayFiles = collectOverlayFromResults(info, &overlayMaskNames, &overlayMaskLabels);
-    const QStringList files = overlayFiles.isEmpty() ? collectMedicalFiles(info) : overlayFiles;
+    QStringList files;
+    if (overlayFiles.isEmpty()) {
+        files = collectMedicalFiles(info);
+        // 只有「直接丢进来一个目录」时才需要猜底图；结果 json 里写明的
+        // 底图/掩膜对（可能分处不同目录）原样保留。
+        if (info.isDir() && mode == QStringLiteral("volume"))
+            files = primaryVolumeFiles(files);
+    } else {
+        files = overlayFiles;
+    }
     if (files.isEmpty()) {
         setLastError(QStringLiteral("影像文件夹为空：%1").arg(info.absoluteFilePath()));
         return {};
@@ -1055,6 +1154,10 @@ QString ViewerHost::addMedicalImage(const QString &localPath)
         }
         extra = genomeOnly;
     } else if (cornerstoneMode) {
+        // 体数据文件夹「追加」时同样只取一张底图 + 掩膜兄弟，别把几十个体数据
+        // 一起塞进去（页面会把每个都按体素拆成器官 Mask）。
+        if (info.isDir())
+            extra = primaryVolumeFiles(extra);
         // 只拿到掩膜时把同目录底图一起带进来，否则查看器只能把掩膜当原图显示。
         QStringList tuned;
         for (const QString &path : extra) {

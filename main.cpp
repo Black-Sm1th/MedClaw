@@ -312,6 +312,7 @@ static void installWebGlUserScript()
 
 static void updateRoundedWindowMask(QWindow *window)
 {
+#ifdef Q_OS_WIN
     if (!window || window->width() <= 0 || window->height() <= 0)
         return;
 
@@ -325,6 +326,14 @@ static void updateRoundedWindowMask(QWindow *window)
     QPainterPath path;
     path.addRoundedRect(QRectF(0, 0, window->width(), window->height()), cornerRadius, cornerRadius);
     window->setMask(QRegion(path.toFillPolygon().toPolygon()));
+#else
+    // Linux/X11：给顶层窗口设过一次 XShape 遮罩之后，窗口管理器（GNOME/mutter +
+    // NVIDIA）就不再跟着窗口的真实尺寸合成——最大化时 X 侧已经是工作区大小，
+    // 屏幕上却还是最大化前的尺寸，看着像「界面只占了窗口一部分」；而且一旦设过，
+    // 后面再把遮罩清掉也恢复不了。圆角改由 QML 自己画（leftContainer /
+    // rightContainer 的 per-corner radius），这里不再设窗口遮罩。
+    Q_UNUSED(window)
+#endif
 }
 
 namespace {
@@ -334,6 +343,9 @@ namespace {
 // 单文件上限 16MB：客户端会打印完整消息体，长时间运行不设上限会撑爆磁盘。
 // 注意：这里只用静态 QFile + 互斥锁，不能用 qDebug，否则会递归。
 constexpr qint64 kClientLogMaxBytes = 16 * 1024 * 1024;
+// 窗口尺寸跟工作区相差不到这个值时，视作“最大化残留”，不当作普通窗口尺寸存取
+// （GNOME/mutter 会把这种尺寸的窗口直接最大化）。
+constexpr int kMaximizedSizeResidue = 32;
 QMutex g_logMutex;
 QFile *g_logFile = nullptr;
 qint64 g_logWritten = 0;
@@ -605,10 +617,12 @@ int main(int argc, char *argv[])
     QSize savedWindowSize = QSettings().value(QStringLiteral("ui/windowSize")).toSize();
     // Older versions could persist the screen-sized geometry while maximizing.
     // Treat that value as stale so it cannot make a windowed launch look full-screen.
+    // 留 32px 余量：GNOME/mutter 会把“只比工作区小几十像素”的窗口直接最大化，
+    // 这种尺寸一旦按普通窗口尺寸恢复，启动就是一开窗即最大化、按钮状态还对不上。
     if (QScreen *screen = QGuiApplication::primaryScreen()) {
         const QSize availableSize = screen->availableGeometry().size();
-        if (savedWindowSize.width() >= availableSize.width()
-            && savedWindowSize.height() >= availableSize.height()) {
+        if (savedWindowSize.width() >= availableSize.width() - kMaximizedSizeResidue
+            && savedWindowSize.height() >= availableSize.height() - kMaximizedSizeResidue) {
             savedWindowSize = QSize();
         }
     }
@@ -789,8 +803,17 @@ int main(int argc, char *argv[])
                         return;
                     }
 
-                    window->setProperty("normalWindowSize", window->size());
-                    const QSize size = window->property("normalWindowSize").toSize();
+                    const QSize size = window->size();
+                    // 贴满工作区的尺寸是“最大化残留”，存下来下次启动又会被窗口
+                    // 管理器自动最大化，普通窗口尺寸要留一点余量。
+                    if (QScreen *screen = window->screen()) {
+                        const QSize available = screen->availableGeometry().size();
+                        if (size.width() >= available.width() - kMaximizedSizeResidue
+                            && size.height() >= available.height() - kMaximizedSizeResidue) {
+                            return;
+                        }
+                    }
+                    window->setProperty("normalWindowSize", size);
                     if (size.isValid())
                         QSettings().setValue(QStringLiteral("ui/windowSize"), size);
                 });
