@@ -24,8 +24,8 @@
 namespace {
 const char kProductionApiBaseUrl[] = "https://www.aethermind.cn/aether";
 const char kTestApiBaseUrl[] = "http://111.6.178.34:23212/aether";
-const char kInternalApiBaseUrl[] = "http://192.168.0.83:8002";
-const char kDefaultInternalApiHost[] = "192.168.0.83";
+const char kInternalApiBaseUrl[] = "http://127.0.0.1:8002";
+const char kDefaultInternalApiHost[] = "127.0.0.1";
 const int kInternalApiPort = 8002;
 
 QString normalizedBaseUrl(QString url)
@@ -502,25 +502,24 @@ AuthController::AuthController(QObject *parent)
         = settings.value(QStringLiteral("auth/networkEnvironment")).toString().trimmed().toLower();
     m_apiEnvironment = apiEnvironmentFromEnvironment(savedNetworkEnvironment);
     m_apiBaseUrl = normalizedBaseUrl(apiBaseUrlForEnvironment(m_apiEnvironment));
-    if (ProductConfig::isBusiness()
-        && (ProductConfig::isNetworkSelectable()
-            || m_apiEnvironment == QStringLiteral("internal"))) {
+    if (ProductConfig::isBusiness()) {
         const QString configuredHost = settings
                                            .value(QStringLiteral("auth/internalApiHost"),
-                                                  ProductConfig::isNetworkSelectable()
-                                                      ? QString()
-                                                      : QString::fromLatin1(kDefaultInternalApiHost))
+                                                  QString::fromLatin1(kDefaultInternalApiHost))
                                            .toString()
                                            .trimmed();
         QHostAddress address;
         if (address.setAddress(configuredHost)
             && address.protocol() == QAbstractSocket::IPv4Protocol) {
             m_internalApiHost = address.toString();
+        } else if (configuredHost.isEmpty()
+                   && settings.contains(QStringLiteral("auth/internalApiHost"))) {
+            // An explicitly cleared public-network value stays empty. If the
+            // user later selects the internal network, login validation asks
+            // for an address.
+            m_internalApiHost.clear();
         } else {
-            m_internalApiHost = ProductConfig::isNetworkSelectable()
-                                    ? QString() : QString::fromLatin1(kDefaultInternalApiHost);
-            if (!ProductConfig::isNetworkSelectable())
-                settings.setValue(QStringLiteral("auth/internalApiHost"), m_internalApiHost);
+            m_internalApiHost = QString::fromLatin1(kDefaultInternalApiHost);
         }
         if (m_apiEnvironment == QStringLiteral("internal"))
             m_apiBaseUrl = m_internalApiHost.isEmpty()
@@ -645,6 +644,11 @@ bool AuthController::networkSelectionEnabled() const
 
 bool AuthController::internalApiHostInputEnabled() const
 {
+    return ProductConfig::isBusiness();
+}
+
+bool AuthController::internalApiHostRequired() const
+{
     return ProductConfig::isBusiness() && m_apiEnvironment == QStringLiteral("internal");
 }
 
@@ -658,15 +662,23 @@ bool AuthController::setInternalApiHost(const QString &host)
     if (!internalApiHostInputEnabled())
         return false;
 
-    QHostAddress address;
     const QString candidate = host.trimmed();
-    if (!address.setAddress(candidate)
-        || address.protocol() != QAbstractSocket::IPv4Protocol) {
+    if (candidate.isEmpty() && internalApiHostRequired()) {
         setErrorMessage(QStringLiteral("请输入有效的内网IPv4地址"));
         return false;
     }
 
-    const QString normalizedHost = address.toString();
+    QString normalizedHost;
+    if (!candidate.isEmpty()) {
+        QHostAddress address;
+        if (!address.setAddress(candidate)
+            || address.protocol() != QAbstractSocket::IPv4Protocol) {
+            setErrorMessage(QStringLiteral("请输入有效的内网IPv4地址"));
+            return false;
+        }
+        normalizedHost = address.toString();
+    }
+
     QSettings settings;
     settings.setValue(QStringLiteral("auth/internalApiHost"), normalizedHost);
     settings.sync();
@@ -676,7 +688,11 @@ bool AuthController::setInternalApiHost(const QString &host)
     }
 
     const bool hostChanged = m_internalApiHost != normalizedHost;
-    const QString newBaseUrl = internalApiBaseUrlForHost(normalizedHost);
+    // In public mode this value is reserved for client-side imaging-tool
+    // configuration; it must not alter the public service API address.
+    const QString newBaseUrl = m_apiEnvironment == QStringLiteral("internal")
+                                   ? internalApiBaseUrlForHost(normalizedHost)
+                                   : m_apiBaseUrl;
     const bool baseUrlChanged = m_apiBaseUrl != newBaseUrl;
     m_internalApiHost = normalizedHost;
     m_apiBaseUrl = newBaseUrl;
@@ -713,20 +729,18 @@ bool AuthController::setNetworkEnvironment(const QString &environment)
     if (normalized == QStringLiteral("internal")) {
         const QString configuredHost
             = settings.value(QStringLiteral("auth/internalApiHost"),
-                             ProductConfig::isNetworkSelectable()
-                                 ? QString()
-                                 : QString::fromLatin1(kDefaultInternalApiHost))
+                             QString::fromLatin1(kDefaultInternalApiHost))
                   .toString()
                   .trimmed();
         QHostAddress address;
         if (address.setAddress(configuredHost)
             && address.protocol() == QAbstractSocket::IPv4Protocol) {
             m_internalApiHost = address.toString();
+        } else if (configuredHost.isEmpty()
+                   && settings.contains(QStringLiteral("auth/internalApiHost"))) {
+            m_internalApiHost.clear();
         } else {
-            m_internalApiHost = ProductConfig::isNetworkSelectable()
-                                    ? QString() : QString::fromLatin1(kDefaultInternalApiHost);
-            if (!ProductConfig::isNetworkSelectable())
-                settings.setValue(QStringLiteral("auth/internalApiHost"), m_internalApiHost);
+            m_internalApiHost = QString::fromLatin1(kDefaultInternalApiHost);
         }
         m_apiBaseUrl = m_internalApiHost.isEmpty()
                            ? QString() : internalApiBaseUrlForHost(m_internalApiHost);
@@ -1004,7 +1018,7 @@ void AuthController::loginWithCredentials(const QString &username, const QString
         setErrorMessage(QStringLiteral("请输入密码"));
         return;
     }
-    if (internalApiHostInputEnabled() && m_internalApiHost.isEmpty()) {
+    if (internalApiHostRequired() && m_internalApiHost.isEmpty()) {
         setErrorMessage(QStringLiteral("请输入有效的内网IPv4地址"));
         return;
     }

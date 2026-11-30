@@ -25,6 +25,7 @@ class AuthController : public QObject
     Q_PROPERTY(QString networkDisplayName READ networkDisplayName NOTIFY networkEnvironmentChanged)
     Q_PROPERTY(bool networkSelectionEnabled READ networkSelectionEnabled CONSTANT)
     Q_PROPERTY(bool internalApiHostInputEnabled READ internalApiHostInputEnabled NOTIFY networkEnvironmentChanged)
+    Q_PROPERTY(bool internalApiHostRequired READ internalApiHostRequired NOTIFY networkEnvironmentChanged)
     Q_PROPERTY(QString internalApiHost READ internalApiHost NOTIFY internalApiHostChanged)
     Q_PROPERTY(QString creditsBalance READ creditsBalance NOTIFY creditsBalanceChanged)
     Q_PROPERTY(QVariantList creditLots READ creditLots NOTIFY creditDetailsChanged)
@@ -47,6 +48,7 @@ public:
     QString networkDisplayName() const;
     bool networkSelectionEnabled() const;
     bool internalApiHostInputEnabled() const;
+    bool internalApiHostRequired() const;
     QString internalApiHost() const;
     QString creditsBalance() const;
     QVariantList creditLots() const;

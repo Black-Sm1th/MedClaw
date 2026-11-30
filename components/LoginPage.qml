@@ -345,7 +345,8 @@ Item {
                 fontSize: 16
                 textColor: Theme.textSolid
                 placeholderColor: Theme.textFaint
-                placeholderText: "请输入内网IP地址"
+                placeholderText: authController.internalApiHostRequired
+                                 ? "请输入内网IP地址" : "请输入内网IP地址（可选）"
                 text: authController.internalApiHost
                 maximumLength: 15
                 inputMethodHints: Qt.ImhFormattedNumbersOnly

@@ -31,7 +31,7 @@
 namespace {
 const char productionApiBaseUrl[] = "https://www.aethermind.cn/aether";
 const char testApiBaseUrl[] = "http://111.6.178.34:23212/aether";
-const char internalApiBaseUrl[] = "http://192.168.0.83:8002";
+const char internalApiBaseUrl[] = "http://127.0.0.1:8002";
 const QString clientVersion(QStringLiteral("v2.0.1"));
 
 QString clientDisplayVersion()
@@ -80,12 +80,9 @@ QString apiBaseUrl()
         return QString::fromLatin1(testApiBaseUrl);
     if (environment == QStringLiteral("internal")) {
         const QString configuredHost
-            = QSettings().value(QStringLiteral("auth/internalApiHost"),
-#ifdef MEDCLAW_NETWORK_CHOOSE
-                                QString())
-#else
-                                QStringLiteral("192.168.0.83"))
-#endif
+            = QSettings()
+                  .value(QStringLiteral("auth/internalApiHost"),
+                         QStringLiteral("127.0.0.1"))
                   .toString()
                   .trimmed();
         QHostAddress address;
