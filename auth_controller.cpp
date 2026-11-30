@@ -36,6 +36,20 @@ QString normalizedBaseUrl(QString url)
     return url;
 }
 
+bool isManagedModelProvider(const QString &providerName)
+{
+    // These providers were created by MedClaw across product editions. Keep
+    // only the provider for the active edition when applying a fresh server
+    // catalog; custom providers configured by the user are left untouched.
+    static const QSet<QString> managedProviders = {
+        QStringLiteral("medclaw-primary"),
+        QStringLiteral("government-primary"),
+        QStringLiteral("imaging-primary"),
+        QStringLiteral("hospital-chang2-primary"),
+        QStringLiteral("qwen-vl")};
+    return managedProviders.contains(providerName);
+}
+
 QString apiEnvironmentFromEnvironment(const QString &selectedEnvironment)
 {
     const QString configuredEnvironment
@@ -302,10 +316,14 @@ bool writeOpenClawModelConfig(const QJsonArray &sourceModels,
     provider[QStringLiteral("apiKey")] = stableToken;
     provider[QStringLiteral("api")] = QStringLiteral("openai-completions");
     provider[QStringLiteral("models")] = models;
+    QStringList staleManagedProviders;
+    for (auto it = providers.constBegin(); it != providers.constEnd(); ++it) {
+        if (it.key() != managedProviderName && isManagedModelProvider(it.key()))
+            staleManagedProviders.append(it.key());
+    }
+    for (const QString &providerName : staleManagedProviders)
+        providers.remove(providerName);
     providers[managedProviderName] = provider;
-    // The old image provider is managed by this client; remove it so stale
-    // models cannot remain selectable after the server catalog changes.
-    providers.remove(QStringLiteral("qwen-vl"));
     modelsConfig[QStringLiteral("mode")] = QStringLiteral("merge");
     modelsConfig[QStringLiteral("providers")] = providers;
     config[QStringLiteral("models")] = modelsConfig;
@@ -351,9 +369,8 @@ bool writeOpenClawModelConfig(const QJsonArray &sourceModels,
     QJsonObject defaultModels = defaults.value(QStringLiteral("models")).toObject();
     QStringList staleManagedRefs;
     for (auto it = defaultModels.constBegin(); it != defaultModels.constEnd(); ++it) {
-        if (it.key().startsWith(QStringLiteral("medclaw-primary/"))
-            || it.key().startsWith(QStringLiteral("hospital-chang2-primary/"))
-            || it.key().startsWith(QStringLiteral("qwen-vl/")))
+        const QString providerName = it.key().section(QLatin1Char('/'), 0, 0);
+        if (isManagedModelProvider(providerName))
             staleManagedRefs.append(it.key());
     }
     for (const QString &key : staleManagedRefs)
