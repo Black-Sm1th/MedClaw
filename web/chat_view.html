@@ -1604,7 +1604,7 @@
 
       function toolVisuallyComplete(items, index, isRunning) {
         var msg = items[index] || {};
-        if (msg.isCancelled === true) return true;
+        if (msg.isCancelled === true || (!isRunning && conversationEndLabel)) return true;
         if (msg.hasToolResult !== true) return false;
         if (msg.isError === true) return true;
         for (var next = index + 1; next < items.length; next++) {
@@ -1625,8 +1625,10 @@
 
       function statusIcon(msg, completed) {
         if (!completed) return '<span class="spinner"></span>';
+        if (msg.isCancelled === true || (msg.msgType === 'toolCall'
+            && msg.hasToolResult !== true && !conversationRunning && conversationEndLabel))
+          return '<span class="dot cancelled"></span>';
         if (msg.isError) return '<span class="dot error"></span>';
-        if (msg.isCancelled === true) return '<span class="dot cancelled"></span>';
         return '<img class="status-icon" src="qrc:///images/toolSuccess.png" alt="">';
       }
 
@@ -1895,7 +1897,10 @@
         html.push('<div class="tool">');
         html.push('<div class="tool-header" data-tool-key="' + escapeAttr(key)
           + '" role="button" tabindex="0" aria-expanded="' + (expanded ? 'true' : 'false') + '">');
-        html.push('<span class="status-slot">' + statusIcon({ isError: msg.isError }, true) + '</span>');
+        html.push('<span class="status-slot">' + statusIcon({
+          isError: msg.isError,
+          isCancelled: msg.isCancelled
+        }, true) + '</span>');
         html.push('<span class="tool-name">' + escapeHtml(toolTitle(msg.toolName)) + '</span>');
         if (summary) html.push('<span class="tool-meta">' + escapeHtml(summary) + '</span>');
         html.push('<span class="tool-arrow" aria-hidden="true">' + (expanded ? '▾' : '▸') + '</span>');
@@ -1989,7 +1994,8 @@
           var item = messages[i] || {};
           if (item.msgRole === 'user')
             break;
-          if (item.msgType === 'toolCall' && !item.hasToolResult)
+          if (item.msgType === 'toolCall' && !item.hasToolResult
+              && (conversationRunning || !conversationEndLabel))
             return false;
         }
         return true;

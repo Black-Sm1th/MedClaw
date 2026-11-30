@@ -5,6 +5,18 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
+static void setToolResult(ChatMessage &message, const QString &content, bool isError)
+{
+    if (!content.isEmpty())
+        message.toolResultText = content;
+    message.hasToolResult = true;
+    // The exec tool can report cancellation before the chat abort event or
+    // in a persisted result with no separate cancellation flag.
+    message.isCancelled = message.isCancelled || content.trimmed().startsWith(
+        QLatin1String("Command aborted before exit code was captured"), Qt::CaseInsensitive);
+    message.isError = !message.isCancelled && toolResultIsError(content, isError);
+}
+
 static QString chatDisplayContent(const QString &content)
 {
     QString display = content;
@@ -259,6 +271,14 @@ void ChatModel::addToolCall(const QString &toolName,
                             const QString &toolArgs,
                             const QString &toolCallId)
 {
+    if (!toolCallId.isEmpty()) {
+        for (const ChatMessage &message : m_messages) {
+            if (message.msgType == QLatin1String("toolCall") && message.isCancelled
+                && message.toolCallId == toolCallId)
+                return;
+        }
+    }
+
     // 工具调用之前的助手文本属于「工具间中间输出」，标记为斜体显示。
     // 跳过相邻的 toolCall / toolResult 行（并行工具调用），只标记紧邻的那条助手文本。
     for (int i = m_messages.count() - 1; i >= 0; --i) {
@@ -297,7 +317,8 @@ void ChatModel::addToolCall(const QString &toolName,
         const QModelIndex orphanIdx = index(i);
         emit dataChanged(orphanIdx, orphanIdx,
                          {MsgTypeRole, RoleRole, ContentRole, ToolNameRole, ToolArgsRole,
-                          ToolCallIdRole, ToolResultTextRole, HasToolResultRole, IsErrorRole});
+                          ToolCallIdRole, ToolResultTextRole, HasToolResultRole, IsErrorRole,
+                          IsCancelledRole});
         emit toolCallChanged(i, messages().at(i).toMap());
         emit messagePayloadChanged();
         return;
@@ -332,16 +353,18 @@ void ChatModel::appendToolResult(const QString &toolName,
 
     for (int i = m_messages.count() - 1; i >= 0; --i) {
         ChatMessage &msg = m_messages[i];
-        const bool idMatches = !toolCallId.isEmpty() && msg.toolCallId == toolCallId;
-        const bool fallbackMatches = toolCallId.isEmpty() && !toolName.isEmpty()
-                                     && msg.toolName == toolName && !msg.hasToolResult;
-        if (msg.msgType != QStringLiteral("toolCall"))
+        if (toolCallId.isEmpty() && msg.role == QLatin1String("user"))
+            break;
+        if (msg.msgType != QLatin1String("toolCall"))
             continue;
+        const bool idMatches = !toolCallId.isEmpty() && msg.toolCallId == toolCallId;
+        const bool nameMatches = toolCallId.isEmpty() && !toolName.isEmpty()
+                                 && msg.toolName == toolName;
         // A late progress event after explicit cancellation must not recreate
         // the just-closed card as a second, apparently running tool call.
-        if (idMatches && msg.hasToolResult)
+        if ((idMatches && msg.hasToolResult) || (nameMatches && msg.isCancelled))
             return;
-        if (!idMatches && !fallbackMatches)
+        if (!idMatches && !(nameMatches && !msg.hasToolResult))
             continue;
 
         // 网关可能发送 delta，也可能发送不断增长的完整快照。
@@ -373,43 +396,28 @@ void ChatModel::addToolResult(const QString &toolName,
                               const QString &toolCallId,
                               bool isError)
 {
+    // Some gateways omit the ID on tool events. Match the latest pending or
+    // cancelled call of that name in the current turn in that case.
     for (int i = m_messages.count() - 1; i >= 0; --i) {
-        if (m_messages[i].msgType == QStringLiteral("toolCall") && !toolCallId.isEmpty()
-            && m_messages[i].toolCallId == toolCallId) {
-            if (!content.isEmpty() || m_messages[i].isCancelled)
-                m_messages[i].toolResultText = content;
-            m_messages[i].hasToolResult = true;
-            m_messages[i].isCancelled = false;
-            m_messages[i].isError = toolResultIsError(content, isError);
-            const QModelIndex idx = index(i);
-            emit dataChanged(idx, idx, {IsErrorRole, ToolResultTextRole, HasToolResultRole,
-                                        IsCancelledRole});
-            emit messagePayloadChanged();
-            emit toolCallChanged(i, messages().at(i).toMap());
-            return;
-        }
-    }
+        ChatMessage &msg = m_messages[i];
+        if (toolCallId.isEmpty() && msg.role == QLatin1String("user"))
+            break;
+        if (msg.msgType != QLatin1String("toolCall"))
+            continue;
+        const bool matches = toolCallId.isEmpty()
+            ? !toolName.isEmpty() && msg.toolName == toolName
+                && (!msg.hasToolResult || msg.isCancelled)
+            : msg.toolCallId == toolCallId;
+        if (!matches)
+            continue;
 
-    // 某些子 agent 的完成事件没有回传 toolCallId。此时仅回退匹配
-    // 最近一个同名且尚未完成的调用，避免原卡片永久停留在“执行中”。
-    if (toolCallId.isEmpty() && !toolName.isEmpty()) {
-        for (int i = m_messages.count() - 1; i >= 0; --i) {
-            if (m_messages[i].msgType != QStringLiteral("toolCall") || m_messages[i].hasToolResult
-                || m_messages[i].toolName != toolName) {
-                continue;
-            }
-            if (!content.isEmpty() || m_messages[i].isCancelled)
-                m_messages[i].toolResultText = content;
-            m_messages[i].hasToolResult = true;
-            m_messages[i].isCancelled = false;
-            m_messages[i].isError = toolResultIsError(content, isError);
-            const QModelIndex idx = index(i);
-            emit dataChanged(idx, idx, {IsErrorRole, ToolResultTextRole, HasToolResultRole,
-                                        IsCancelledRole});
-            emit messagePayloadChanged();
-            emit toolCallChanged(i, messages().at(i).toMap());
-            return;
-        }
+        setToolResult(msg, content, isError);
+        const QModelIndex idx = index(i);
+        emit dataChanged(idx, idx, {IsErrorRole, ToolResultTextRole, HasToolResultRole,
+                                    IsCancelledRole});
+        emit messagePayloadChanged();
+        emit toolCallChanged(i, messages().at(i).toMap());
+        return;
     }
 
     const int idx = m_messages.count();
@@ -421,7 +429,7 @@ void ChatModel::addToolResult(const QString &toolName,
     msg.msgType = QStringLiteral("toolResult");
     msg.toolName = toolName;
     msg.toolCallId = toolCallId;
-    msg.isError = toolResultIsError(content, isError);
+    setToolResult(msg, content, isError);
     m_messages.append(msg);
     endInsertRows();
     emit countChanged();
@@ -743,14 +751,12 @@ void ChatModel::mergeHistorySnapshot(const QVariantList &messages)
         ChatMessage &current = m_messages[row];
         if (current.msgType == QLatin1String("toolCall")
             && incoming.msgType == QLatin1String("toolCall")) {
-            const QString resultText = current.isCancelled && incoming.hasToolResult
-                ? incoming.toolResultText
-                : (incoming.toolResultText.size() >= current.toolResultText.size()
-                       ? incoming.toolResultText : current.toolResultText);
+            const bool isCancelled = current.isCancelled || incoming.isCancelled;
+            const QString resultText = !incoming.toolResultText.isEmpty()
+                && (isCancelled || incoming.toolResultText.size() >= current.toolResultText.size())
+                ? incoming.toolResultText : current.toolResultText;
             const bool hasResult = current.hasToolResult || incoming.hasToolResult;
-            const bool isError = current.isError || incoming.isError;
-            const bool isCancelled = incoming.hasToolResult
-                ? incoming.isCancelled : current.isCancelled;
+            const bool isError = !isCancelled && (current.isError || incoming.isError);
             if (current.toolArgs.isEmpty())
                 current.toolArgs = incoming.toolArgs;
             const bool changed = current.toolResultText != resultText
@@ -1015,10 +1021,8 @@ void ChatModel::loadHistory(const QVariantList &messages)
                             && m_messages[i].toolCallId.isEmpty()
                             && m_messages[i].toolName == toolName
                             && !m_messages[i].hasToolResult))) {
-                    m_messages[i].toolResultText = m.value(QStringLiteral("content")).toString();
-                    m_messages[i].hasToolResult = true;
-                    m_messages[i].isError = toolResultIsError(
-                        content, m.value(QStringLiteral("isError")).toBool());
+                    setToolResult(m_messages[i], content,
+                                  m.value(QStringLiteral("isError")).toBool());
                     merged = true;
                     break;
                 }
@@ -1033,10 +1037,8 @@ void ChatModel::loadHistory(const QVariantList &messages)
                         || m_messages[i].toolName != toolName) {
                         continue;
                     }
-                    m_messages[i].toolResultText = content;
-                    m_messages[i].hasToolResult = true;
-                    m_messages[i].isError = toolResultIsError(
-                        content, m.value(QStringLiteral("isError")).toBool());
+                    setToolResult(m_messages[i], content,
+                                  m.value(QStringLiteral("isError")).toBool());
                     merged = true;
                     break;
                 }
@@ -1046,13 +1048,12 @@ void ChatModel::loadHistory(const QVariantList &messages)
 
             ChatMessage msg;
             msg.role = QStringLiteral("tool");
-            msg.content = m.value(QStringLiteral("content")).toString();
+            msg.content = content;
             msg.timestamp = QDateTime::currentDateTime();
             msg.msgType = QStringLiteral("toolResult");
             msg.toolName = m.value(QStringLiteral("toolName")).toString();
             msg.toolCallId = toolCallId;
-            msg.isError = toolResultIsError(
-                msg.content, m.value(QStringLiteral("isError")).toBool());
+            setToolResult(msg, content, m.value(QStringLiteral("isError")).toBool());
             m_messages.append(msg);
             continue;
         }
