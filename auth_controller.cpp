@@ -119,6 +119,106 @@ QString internalApiBaseUrlForHost(const QString &host)
     return QStringLiteral("http://%1:%2").arg(host).arg(kInternalApiPort);
 }
 
+// Both B-end networks expose an IP box. Public and internal deployments are
+// different machines, so each environment keeps its own host and switching
+// networks must not overwrite the other one.
+const char kPublicApiHostKey[] = "auth/publicApiHost";
+const char kInternalApiHostKey[] = "auth/internalApiHost";
+const int kBrokerPort = 8848;
+
+QString normalizedApiHost(const QString &host)
+{
+    const QString candidate = host.trimmed();
+    if (candidate.isEmpty())
+        return QString();
+    QHostAddress address;
+    if (!address.setAddress(candidate)
+        || address.protocol() != QAbstractSocket::IPv4Protocol)
+        return QString();
+    return address.toString();
+}
+
+QString apiHostSettingsKey(const QString &environment)
+{
+    return environment == QStringLiteral("internal")
+               ? QString::fromLatin1(kInternalApiHostKey)
+               : QString::fromLatin1(kPublicApiHostKey);
+}
+
+QString savedApiHost(QSettings &settings, const QString &environment, const QString &fallback)
+{
+    const QString key = apiHostSettingsKey(environment);
+    if (!settings.contains(key))
+        return fallback;
+    // An explicitly cleared value stays empty; only a missing key falls back.
+    return normalizedApiHost(settings.value(key).toString());
+}
+
+void applyImagingBrokerConfig(QJsonObject &config, const QString &host)
+{
+    QJsonObject plugins = config.value(QStringLiteral("plugins")).toObject();
+    QJsonObject entries = plugins.value(QStringLiteral("entries")).toObject();
+    // Only patch an entry the gateway already owns. Creating a bare entry here
+    // would drop "enabled": true and silently disable the bundled plugin.
+    if (!entries.contains(QStringLiteral("imaging-skills")))
+        return;
+    QJsonObject imaging = entries.value(QStringLiteral("imaging-skills")).toObject();
+    QJsonObject imagingConfig = imaging.value(QStringLiteral("config")).toObject();
+    if (!host.isEmpty()) {
+        // RADAR and NV-Reason-CT now run as broker tools, so one broker URL
+        // is enough for the whole imaging backend on this deployment.
+        imagingConfig[QStringLiteral("brokerBaseUrl")]
+            = QStringLiteral("http://%1:%2").arg(host).arg(kBrokerPort);
+    }
+    imaging[QStringLiteral("config")] = imagingConfig;
+    entries[QStringLiteral("imaging-skills")] = imaging;
+    plugins[QStringLiteral("entries")] = entries;
+    config[QStringLiteral("plugins")] = plugins;
+}
+
+// Patch only the imaging plugin config so an IP edit takes effect without
+// waiting for a fresh model list. `plugins` changes restart the gateway, which
+// is the intended way to apply the new host.
+bool writeImagingBrokerConfig(const QString &host, QString *errorMessage)
+{
+    if (!ProductConfig::isBusiness())
+        return true;
+    QString stateDir = qEnvironmentVariable("OPENCLAW_STATE_DIR").trimmed();
+    if (stateDir.isEmpty())
+        stateDir = QDir(QDir::homePath()).filePath(QStringLiteral(".openclaw"));
+    const QString configPath = QDir(stateDir).filePath(QStringLiteral("openclaw.json"));
+    QFile input(configPath);
+    QJsonObject config;
+    if (input.exists()) {
+        if (!input.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("无法读取 OpenClaw 配置：%1").arg(input.errorString());
+            return false;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(input.readAll(), &parseError);
+        input.close();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("OpenClaw 配置格式无效：%1")
+                                    .arg(parseError.errorString());
+            return false;
+        }
+        config = document.object();
+    }
+    applyImagingBrokerConfig(config, host);
+    QDir().mkpath(QFileInfo(configPath).absolutePath());
+    QSaveFile output(configPath);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::Text)
+        || output.write(QJsonDocument(config).toJson(QJsonDocument::Indented)) < 0
+        || !output.commit()) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("无法写入 OpenClaw 配置：%1").arg(output.errorString());
+        return false;
+    }
+    return true;
+}
+
 QString apiRoutePath(const QString &route, const QString &environment)
 {
     if (environment == QStringLiteral("internal")
@@ -242,6 +342,7 @@ bool writeOpenClawModelConfig(const QJsonArray &sourceModels,
                               const QString &stableToken,
                               const QString &apiBaseUrl,
                               const QString &apiEnvironment,
+                              const QString &deploymentHost,
                               QString *errorMessage)
 {
     QJsonArray models;
@@ -390,26 +491,10 @@ bool writeOpenClawModelConfig(const QJsonArray &sourceModels,
     }
     agents[QStringLiteral("defaults")] = defaults;
     config[QStringLiteral("agents")] = agents;
-#if defined(MEDCLAW_TENANT_HOSPITAL_CHANG2)
-    // 内网版：影像工具的两个服务跟 API 在同一台盒子上，只是端口不同。
-    // 以前这两个地址要人工改每台机器的 ~/.openclaw/openclaw.json，漏改就会
-    // 退回插件内置的公网默认值（111.6.178.34:22301/22302），内网必然失败。
-    const QString internalHost = QUrl(apiBaseUrl).host();
-    if (apiEnvironment == QStringLiteral("internal") && !internalHost.isEmpty()) {
-        QJsonObject plugins = config.value(QStringLiteral("plugins")).toObject();
-        QJsonObject pluginEntries = plugins.value(QStringLiteral("entries")).toObject();
-        QJsonObject imaging = pluginEntries.value(QStringLiteral("imaging-skills")).toObject();
-        QJsonObject imagingConfig = imaging.value(QStringLiteral("config")).toObject();
-        imagingConfig[QStringLiteral("radarBaseUrl")]
-            = QStringLiteral("http://%1:19000").arg(internalHost);
-        imagingConfig[QStringLiteral("nvReasonCtBaseUrl")]
-            = QStringLiteral("http://%1:19001").arg(internalHost);
-        imaging[QStringLiteral("config")] = imagingConfig;
-        pluginEntries[QStringLiteral("imaging-skills")] = imaging;
-        plugins[QStringLiteral("entries")] = pluginEntries;
-        config[QStringLiteral("plugins")] = plugins;
-    }
-#endif
+    // Every B-end build points the imaging backend at the IP the user entered.
+    // RADAR and NV-Reason-CT are broker tools now, so only brokerBaseUrl is
+    // needed; both networks use the same port on their own deployment host.
+    applyImagingBrokerConfig(config, deploymentHost);
 
     QDir().mkpath(QFileInfo(configPath).absolutePath());
     QSaveFile output(configPath);
@@ -503,24 +588,26 @@ AuthController::AuthController(QObject *parent)
     m_apiEnvironment = apiEnvironmentFromEnvironment(savedNetworkEnvironment);
     m_apiBaseUrl = normalizedBaseUrl(apiBaseUrlForEnvironment(m_apiEnvironment));
     if (ProductConfig::isBusiness()) {
-        const QString configuredHost = settings
-                                           .value(QStringLiteral("auth/internalApiHost"),
-                                                  QString::fromLatin1(kDefaultInternalApiHost))
-                                           .toString()
-                                           .trimmed();
-        QHostAddress address;
-        if (address.setAddress(configuredHost)
-            && address.protocol() == QAbstractSocket::IPv4Protocol) {
-            m_internalApiHost = address.toString();
-        } else if (configuredHost.isEmpty()
-                   && settings.contains(QStringLiteral("auth/internalApiHost"))) {
-            // An explicitly cleared public-network value stays empty. If the
-            // user later selects the internal network, login validation asks
-            // for an address.
-            m_internalApiHost.clear();
-        } else {
-            m_internalApiHost = QString::fromLatin1(kDefaultInternalApiHost);
+        // Migration: the first public B build stored its imaging host in the
+        // shared auth/internalApiHost key. Only a public-only build can safely
+        // copy it — in a selectable build that key belongs to the internal box.
+        if (!ProductConfig::isInternalNetwork() && !ProductConfig::isNetworkSelectable()
+            && !settings.contains(QString::fromLatin1(kPublicApiHostKey))) {
+            const QString legacyHost = normalizedApiHost(
+                settings.value(QString::fromLatin1(kInternalApiHostKey)).toString());
+            if (!legacyHost.isEmpty()) {
+                settings.setValue(QString::fromLatin1(kPublicApiHostKey), legacyHost);
+                settings.sync();
+            }
         }
+        // Public and internal deployments have their own IP; load only the
+        // current environment's host so editing one never touches the other.
+        m_internalApiHost = savedApiHost(
+            settings,
+            m_apiEnvironment,
+            m_apiEnvironment == QStringLiteral("internal")
+                ? QString::fromLatin1(kDefaultInternalApiHost)
+                : QString());
         if (m_apiEnvironment == QStringLiteral("internal"))
             m_apiBaseUrl = m_internalApiHost.isEmpty()
                                ? QString() : internalApiBaseUrlForHost(m_internalApiHost);
@@ -668,28 +755,23 @@ bool AuthController::setInternalApiHost(const QString &host)
         return false;
     }
 
-    QString normalizedHost;
-    if (!candidate.isEmpty()) {
-        QHostAddress address;
-        if (!address.setAddress(candidate)
-            || address.protocol() != QAbstractSocket::IPv4Protocol) {
-            setErrorMessage(QStringLiteral("请输入有效的内网IPv4地址"));
-            return false;
-        }
-        normalizedHost = address.toString();
+    const QString normalizedHost = normalizedApiHost(candidate);
+    if (!candidate.isEmpty() && normalizedHost.isEmpty()) {
+        setErrorMessage(QStringLiteral("请输入有效的内网IPv4地址"));
+        return false;
     }
 
     QSettings settings;
-    settings.setValue(QStringLiteral("auth/internalApiHost"), normalizedHost);
+    settings.setValue(apiHostSettingsKey(m_apiEnvironment), normalizedHost);
     settings.sync();
     if (settings.status() != QSettings::NoError) {
-        setErrorMessage(QStringLiteral("无法保存内网IP地址设置"));
+        setErrorMessage(QStringLiteral("无法保存IP地址设置"));
         return false;
     }
 
     const bool hostChanged = m_internalApiHost != normalizedHost;
-    // In public mode this value is reserved for client-side imaging-tool
-    // configuration; it must not alter the public service API address.
+    // In public mode this value only feeds the imaging broker config; the
+    // public service API stays on its domain.
     const QString newBaseUrl = m_apiEnvironment == QStringLiteral("internal")
                                    ? internalApiBaseUrlForHost(normalizedHost)
                                    : m_apiBaseUrl;
@@ -700,8 +782,13 @@ bool AuthController::setInternalApiHost(const QString &host)
         emit internalApiHostChanged();
     if (baseUrlChanged)
         emit apiBaseUrlChanged();
+    if (hostChanged || baseUrlChanged) {
+        QString configError;
+        if (!writeImagingBrokerConfig(m_internalApiHost, &configError))
+            qWarning().noquote() << "[API] imaging broker config not saved:" << configError;
+    }
     clearError();
-    qInfo().noquote() << "[API] internal host updated to" << m_internalApiHost;
+    qInfo().noquote() << "[API] deployment host updated to" << m_internalApiHost;
     return true;
 }
 
@@ -715,6 +802,8 @@ bool AuthController::setNetworkEnvironment(const QString &environment)
         return false;
 
     QSettings settings;
+    // Persist the host of the network we are leaving before switching keys.
+    settings.setValue(apiHostSettingsKey(m_apiEnvironment), m_internalApiHost);
     settings.setValue(QStringLiteral("auth/networkEnvironment"), normalized);
     settings.sync();
     if (settings.status() != QSettings::NoError) {
@@ -727,24 +816,16 @@ bool AuthController::setNetworkEnvironment(const QString &environment)
     const QString previousInternalHost = m_internalApiHost;
     m_apiEnvironment = normalized;
     if (normalized == QStringLiteral("internal")) {
-        const QString configuredHost
-            = settings.value(QStringLiteral("auth/internalApiHost"),
-                             QString::fromLatin1(kDefaultInternalApiHost))
-                  .toString()
-                  .trimmed();
-        QHostAddress address;
-        if (address.setAddress(configuredHost)
-            && address.protocol() == QAbstractSocket::IPv4Protocol) {
-            m_internalApiHost = address.toString();
-        } else if (configuredHost.isEmpty()
-                   && settings.contains(QStringLiteral("auth/internalApiHost"))) {
-            m_internalApiHost.clear();
-        } else {
-            m_internalApiHost = QString::fromLatin1(kDefaultInternalApiHost);
-        }
+        m_internalApiHost = savedApiHost(
+            settings,
+            m_apiEnvironment,
+            QString::fromLatin1(kDefaultInternalApiHost));
         m_apiBaseUrl = m_internalApiHost.isEmpty()
                            ? QString() : internalApiBaseUrlForHost(m_internalApiHost);
     } else {
+        // The public service API keeps its domain; the host box only drives
+        // the imaging broker for this deployment.
+        m_internalApiHost = savedApiHost(settings, m_apiEnvironment, QString());
         m_apiBaseUrl = normalizedBaseUrl(apiBaseUrlForEnvironment(normalized));
     }
     if (previousEnvironment != m_apiEnvironment)
@@ -755,9 +836,15 @@ bool AuthController::setNetworkEnvironment(const QString &environment)
         emit apiBaseUrlChanged();
     if (previousEnvironment != m_apiEnvironment && m_loggedIn)
         clearSession();
+    if (previousInternalHost != m_internalApiHost) {
+        QString configError;
+        if (!writeImagingBrokerConfig(m_internalApiHost, &configError))
+            qWarning().noquote() << "[API] imaging broker config not saved:" << configError;
+    }
     clearError();
     qInfo().noquote() << "[API] selected environment:" << m_apiEnvironment
-                      << "baseUrl:" << m_apiBaseUrl;
+                      << "baseUrl:" << m_apiBaseUrl
+                      << "deploymentHost:" << m_internalApiHost;
     return true;
 }
 QString AuthController::creditsBalance() const
@@ -846,7 +933,7 @@ void AuthController::fetchAndApplyModelConfig(const QString &token,
         } else {
             if (current) {
                 ok = writeOpenClawModelConfig(
-                    modelArray, token, m_apiBaseUrl, m_apiEnvironment, &message);
+                    modelArray, token, m_apiBaseUrl, m_apiEnvironment, m_internalApiHost, &message);
                 qInfo().noquote() << "[KB-INIT][Auth] model configuration applied"
                                   << "generation=" << generation
                                   << "success=" << ok
