@@ -6109,7 +6109,7 @@ ApplicationWindow {
                         tilt: -3,
                         note: "脑结构分区与体积、儿童脑肿瘤分割、去颅骨、BIDS 准备；暂无卒中/脑出血/白质病变",
                         toolIds: ["imaging_nd_fastsurfer", "imaging_nd_petu", "imaging_nd_hdbet",
-                                  "imaging_nd_synthstrip", "imaging_bids_prepare", "imaging_deepprep",
+                                  "imaging_nd_synthstrip", "imaging_bids_prepare",
                                   "imaging_radiomics", "imaging_mask_qc"]
                     },
                     {
