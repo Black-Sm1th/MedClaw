@@ -2028,7 +2028,10 @@
         var next = messages[index + 1];
         if (isThoughtAside(index))
           return '';
-        if (next && next.msgRole !== 'user')
+        // 超长会话跑完后，网关会压缩上下文并在会话末尾追加一条 compaction 分隔行。
+        // 它不属于本轮内容：若把它当成"后面还有消息"，本轮永远不落尾，
+        // 「✓ 任务完成 + 产物清单」就整块消失了（长任务尤其容易踩到）。
+        if (next && next.msgRole !== 'user' && !isCompactionMarker(next))
           return '';
         var start = turnStartIndex(index);
         if (conversationRunning && start === lastUserMessageIndex())

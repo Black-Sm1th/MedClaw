@@ -668,6 +668,10 @@ bool ChatModel::setArtifactsForLastAssistant(const QVariantList &artifacts)
         if (msg.role != QLatin1String("assistant") || msg.msgType != QLatin1String("text")) {
             continue;
         }
+        // 上下文压缩后网关会在末尾追加一条内容为 "compaction" 的提示行（页面渲染成分隔线）。
+        // 它不可能承载产物：挂上去就看不见了。
+        if (msg.content.trimmed().compare(QStringLiteral("compaction"), Qt::CaseInsensitive) == 0)
+            continue;
         if (fallback < 0)
             fallback = i;
         if (msg.isIntermediate)

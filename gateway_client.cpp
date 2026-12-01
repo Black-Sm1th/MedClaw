@@ -2368,6 +2368,11 @@ QVariantList GatewayClient::restoreSessionArtifacts(const QString &sessionKey,
                     != QLatin1String("text")) {
                 continue;
             }
+            // 上下文压缩追加的 "compaction" 提示行不是真消息（页面渲染成分隔线），
+            // 产物挂到它上面就永远看不见了。
+            if (message.value(QStringLiteral("content")).toString().trimmed()
+                    .compare(QStringLiteral("compaction"), Qt::CaseInsensitive) == 0)
+                continue;
             if (!message.value(QStringLiteral("artifacts")).toList().isEmpty())
                 continue;
             message.insert(QStringLiteral("artifacts"),
