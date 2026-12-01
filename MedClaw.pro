@@ -149,7 +149,13 @@ win32 {
     QMAKE_POST_LINK += cmd /c \"robocopy $$shell_quote($$viewer_web_source) $$shell_quote($$viewer_web_target) /E /XO /XD node_modules .git /NFL /NDL /NJH /NJS /NC /NS /NP & if errorlevel 8 exit /b 1\"
 } else {
     viewer_web_target = $$shell_path($$OUT_PWD/viewer-web)
-    QMAKE_POST_LINK += $$QMAKE_COPY_DIR $$shell_quote($$viewer_web_source) $$shell_quote($$viewer_web_target)
+    # 拷完之后给 cornerstone3d 的 bundle 打「轴对齐 NIfTI affine」补丁：
+    # 该退化情况下轴位 CT 的体数据在阅片台里整块黑屏；而 bundle 是预编译产物、
+    # 不受本仓库源码控制，换 bundle 或从旧 dist 构建时很容易丢补丁。脚本幂等
+    #（已打过会跳过），打不上只提示、不中断构建。
+    viewer_affine_patch = $$shell_path($$PWD/tests/patch-viewer-nifti-affine.py)
+    QMAKE_POST_LINK += $$QMAKE_COPY_DIR $$shell_quote($$viewer_web_source) $$shell_quote($$viewer_web_target) \
+        " ; python3 $$shell_quote($$viewer_affine_patch) $$shell_quote($$viewer_web_target/cornerstone3d) || echo WARNING: viewer bundle affine patch skipped"
 }
 
 contains(DEFINES, MEDCLAW_EDITION_IMAGING) {
