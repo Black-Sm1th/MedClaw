@@ -49,6 +49,7 @@
 #include "session_reader.h"
 #include "updatecontroller.h"
 #include "viewer-host-qt/include/ViewerHost.h"
+#include "viewer-host-qt/include/ViewerRequestWatcher.h"
 
 namespace {
 QMutex g_clientInitLogMutex;
@@ -697,6 +698,10 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("fileTreeProvider"), &fileTreeProvider);
     Thumbnailer thumbnailer;
     engine.rootContext()->setContextProperty(QStringLiteral("thumbnailer"), &thumbnailer);
+    // 工具侧「请把阅片窗口重新打开」的请求文件监听（不依赖 WS 事件）。
+    ViewerRequestWatcher viewerRequestWatcher;
+    engine.rootContext()->setContextProperty(QStringLiteral("viewerRequestWatcher"),
+                                             &viewerRequestWatcher);
     // 诊断用：MEDCLAW_TREE_OPEN=<路径或 file:// URL> 启动时自动打开文件树
     engine.rootContext()->setContextProperty(QStringLiteral("fileTreeAutoOpen"),
                                              qEnvironmentVariable("MEDCLAW_TREE_OPEN"));

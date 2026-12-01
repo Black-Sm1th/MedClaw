@@ -4235,6 +4235,20 @@ ApplicationWindow {
                         // for the viewer endpoint to appear.
                         newTaskRec.openArtifactPath(path)
                     }
+                    function onViewerActionRequested(action, path) {
+                        // 任何阅片动作（screenshot/status/mask…）都可能碰上
+                        // 上一次把窗口关掉了：把阅片窗口拉回来，工具侧会等端点。
+                        newTaskRec.ensureMedicalViewer(action, path)
+                    }
+                }
+                Connections {
+                    target: typeof viewerRequestWatcher !== "undefined"
+                            ? viewerRequestWatcher : null
+                    function onReopenRequested(action, path) {
+                        // 工具侧拿不到端点时会写请求文件（不依赖 WS 事件，
+                        // 所以 CLI/其他渠道发起的轮次也能把窗口重开）。
+                        newTaskRec.ensureMedicalViewer(action, path)
+                    }
                 }
                 property bool artifactSidebarVisible: false
                 property var sessionInputFiles: []
@@ -5759,6 +5773,43 @@ ApplicationWindow {
                     splitMiddleCollapsed = false
                     ensureWorkspace()
                     splitMiddleTab = "artifacts"
+                }
+
+                /// Agent 发来阅片命令（screenshot/status/layout/mask…）时，如果当前
+                /// 会话里已经没有影像窗口（上一次被关掉了），就把最近一次打开的影像
+                /// 重新开出来。工具侧会等端点出现再发命令，所以这里只要让窗口回来。
+                function ensureMedicalViewer(action, path) {
+                    var name = String(action || "")
+                    if (name === "close")
+                        return
+                    if (name === "open" || name === "add") {
+                        // 已经有影像窗口时 open/add 由 onViewerOpenRequested 负责，
+                        // 这里再开一次会把画面重置一遍。
+                        if (findMedicalHostTab() >= 0)
+                            return
+                    } else if (typeof viewerRequestWatcher !== "undefined"
+                               && viewerRequestWatcher.medicalViewerReady()) {
+                        // 端点还在，说明影像确实开着，工具会直接命令它。
+                        return
+                    }
+                    var target = String(path || "")
+                    if (!target) {
+                        var history = medicalHistory || []
+                        if (history.length > 0)
+                            target = String((history[0] || {}).path || "")
+                    }
+                    if (!target)
+                        return
+                    var info = $MainViewController.localPathInfo(target)
+                    if (!info || !info.absolutePath)
+                        return
+                    console.log("[MedicalOpen] agent action=" + name + " reopen " + info.absolutePath)
+                    openOfficeFile({
+                        path: info.absolutePath,
+                        name: String(info.fileName || info.absolutePath.split("/").pop()),
+                        extension: String(info.ext || fileExtension(info.absolutePath)),
+                        folder: info.isDirectory === true
+                    })
                 }
 
                 function openArtifactPath(path) {

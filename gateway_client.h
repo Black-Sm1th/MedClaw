@@ -650,6 +650,9 @@ signals:
 
     /// imaging_viewer 的 open/add：客户端据此自动打开阅片窗口
     void viewerOpenRequested(const QString &path, bool add);
+    /// imaging_viewer 的任意动作（含 screenshot/status/mask…）：客户端据此在
+    /// 阅片窗口已被关掉时把最近一次影像重新打开。open/add 的 path 一并带上。
+    void viewerActionRequested(const QString &action, const QString &path);
 
     // ── 错误 ──
     void errorOccurred(const QString &message); ///< 发生错误

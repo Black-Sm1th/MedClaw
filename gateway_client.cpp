@@ -6579,6 +6579,7 @@ void GatewayClient::emitToolCallEvent(const QString &toolName,
     if (toolName == QLatin1String("imaging_viewer")) {
         const QJsonObject call = parseToolArguments(toolArgs);
         const QString action = call.value(QStringLiteral("action")).toString().trimmed().toLower();
+        QString path;
         if (action == QLatin1String("open") || action == QLatin1String("add")) {
             QJsonObject actionArgs;
             const QJsonValue rawArgs = call.value(QStringLiteral("args"));
@@ -6587,10 +6588,13 @@ void GatewayClient::emitToolCallEvent(const QString &toolName,
             } else if (rawArgs.isString()) {
                 actionArgs = parseToolArguments(rawArgs.toString());
             }
-            const QString path = actionArgs.value(QStringLiteral("path")).toString().trimmed();
+            path = actionArgs.value(QStringLiteral("path")).toString().trimmed();
             if (!path.isEmpty())
                 emit viewerOpenRequested(path, action == QLatin1String("add"));
         }
+        // screenshot/status/mask… 也可能碰上"上一次把它关掉了"：动作一起广播出去，
+        // 客户端在阅片窗口不在时把最近一次影像重新打开；工具侧会等端点再发命令。
+        emit viewerActionRequested(action, path);
     }
     emit toolCallReceived(toolName, toolArgs, toolCallId);
 }
