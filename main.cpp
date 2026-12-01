@@ -173,10 +173,10 @@ static void configureQtWebEngineRuntime(const char *executablePath)
     // 在 ANGLE/D3D11 下正常。
     // MEDCLAW_WEBENGINE_GL=desktop → 两边一起退回桌面 OpenGL（排障用）
     // MEDCLAW_SOFTWARE_OPENGL=1    → 两边一起走 Qt 自带 Mesa 软件渲染
-#ifdef Q_OS_WIN
     const bool hardwareGpu = qEnvironmentVariableIntValue("MEDCLAW_SOFTWARE_OPENGL") != 1;
     const QByteArray glBackend = qgetenv("MEDCLAW_WEBENGINE_GL").trimmed().toLower();
     const bool desktopGl = !hardwareGpu || glBackend == QByteArray("desktop");
+#ifdef Q_OS_WIN
     if (desktopGl) {
         qputenv("QT_OPENGL", hardwareGpu ? "desktop" : "software");
         qputenv("QSG_RHI_BACKEND", "opengl");
@@ -184,6 +184,15 @@ static void configureQtWebEngineRuntime(const char *executablePath)
     } else {
         qputenv("QSG_RHI_BACKEND", "d3d11");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+    }
+#else
+    // Linux/macOS：Qt Quick 保持平台默认（Linux 是 OpenGL），只在软件渲染或
+    // 桌面 GL 排障时才改 QT_OPENGL；WebEngine 侧的开关见下面的 Linux flags 分支。
+    if (!hardwareGpu) {
+        qputenv("QT_OPENGL", "software");
+        qputenv("QSG_RHI_BACKEND", "opengl");
+    } else if (desktopGl) {
+        qputenv("QT_OPENGL", "desktop");
     }
 #endif
 
@@ -242,6 +251,40 @@ static void configureQtWebEngineRuntime(const char *executablePath)
 #endif
     if (!hardwareGpu)
         appendChromiumFlag(flags, "--enable-webgl-software-rendering");
+#elif defined(Q_OS_LINUX)
+    // Linux：Qt6.8 的 WebEngine 后端由 Chromium 自己选，Mesa/NVIDIA/虚拟机组合
+    // 常被 blocklist 判成不支持 WebGL。表现是 DOM、Mask 统计都正常，所有 WebGL
+    // canvas 全黑（2026-12-01 现场：Axial 与「原始图像」预览同时全黑——预览就是
+    // 把 Axial 的 canvas drawImage 过去的；Mask 体素数是纯 JS 算的，所以照样正确）。
+    // 默认只加 --ignore-gpu-blocklist 让硬件 WebGL 有机会跑起来，不改后端；
+    // 出问题再按环境变量逐级试，日志里会打印最终 flags：
+    //   MEDCLAW_WEBENGINE_GL=angle|egl     → --use-gl=angle|egl
+    //   MEDCLAW_WEBENGINE_ANGLE=gl|vulkan|swiftshader → --use-angle=...
+    //   MEDCLAW_WEBENGINE_GL=desktop       → --use-gl=desktop（X11 老驱动）
+    //   MEDCLAW_SOFTWARE_OPENGL=1          → ANGLE/SwiftShader 软件兜底
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (!hardwareGpu) {
+        appendChromiumFlag(flags, "--use-gl=angle");
+        appendChromiumFlag(flags, "--use-angle=swiftshader");
+        appendChromiumFlag(flags, "--enable-unsafe-swiftshader");
+        appendChromiumFlag(flags, "--enable-webgl-software-rendering");
+    } else if (desktopGl) {
+        appendChromiumFlag(flags, "--use-gl=desktop");
+    } else {
+        appendChromiumFlag(flags, "--ignore-gpu-blocklist");
+        if (glBackend == QByteArray("angle"))
+            appendChromiumFlag(flags, "--use-gl=angle");
+        else if (glBackend == QByteArray("egl"))
+            appendChromiumFlag(flags, "--use-gl=egl");
+        const QByteArray angleBackend = qgetenv("MEDCLAW_WEBENGINE_ANGLE").trimmed();
+        if (!angleBackend.isEmpty())
+            appendChromiumFlag(flags, QByteArray("--use-angle=") + angleBackend);
+    }
+#else
+    appendChromiumFlag(flags, "--use-gl=desktop");
+    if (!hardwareGpu)
+        appendChromiumFlag(flags, "--enable-webgl-software-rendering");
+#endif
 #endif
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     appendChromiumFlag(flags, "--disable-web-security");
@@ -446,6 +489,12 @@ int main(int argc, char *argv[])
     QCoreApplication::setOrganizationName(ProductConfig::settingsOrganizationName());
     // 尽早装上：后面的网关/会话/产物采集日志都要能落盘
     installFileMessageHandler();
+    // 落盘一份最终的 GPU/WebGL 取值：Linux 上「影像能加载、WebGL 画不出来」时，
+    // 直接看客户端日志里这行就知道实际用了哪个后端（configureQtWebEngineRuntime
+    // 在日志装好之前跑，那里的 qDebug 只到 stderr）。
+    qInfo().noquote() << "[WebEngine] resolved QT_OPENGL=" << qgetenv("QT_OPENGL")
+                      << "QSG_RHI_BACKEND=" << qgetenv("QSG_RHI_BACKEND")
+                      << "CHROMIUM_FLAGS=" << qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
     QCoreApplication::setApplicationName(ProductConfig::settingsApplicationName());
     installWebGlUserScript();
 
