@@ -20,6 +20,8 @@ ApplicationWindow {
         property int closeBehavior: 0
         property bool showClosePrompt: true
         property string theme: "light"
+        property real sidebarWidth: 280
+        property real splitChatWidth: 0
     }
     function requestClose() {
         if (workspaceSettings.showClosePrompt) {
@@ -267,7 +269,13 @@ ApplicationWindow {
     readonly property bool governmentEdition: buildGovernmentEdition
     readonly property bool imagingEdition: buildImagingEdition
     readonly property bool compactLayout: width < 1100
-    readonly property bool sidebarExpanded: !sidebarCollapsed && !compactLayout
+    readonly property bool sidebarExpanded: sidebarResizeHandle.resizing
+                                            ? sidebarResizeHandle.resizeWidth >= 220
+                                            : !sidebarCollapsed && (!compactLayout || sidebarManuallyExpanded)
+    property bool sidebarManuallyExpanded: false
+    property real preferredSidebarWidth: Math.max(220, Math.min(480, workspaceSettings.sidebarWidth))
+    readonly property real maximumSidebarWidth: Math.max(220, Math.min(480, width
+        - ((newTaskRec.visible && newTaskRec.splitMode && !newTaskRec.splitMiddleCollapsed) ? 620 : 320)))
     readonly property int windowCornerRadius: 12
     // 无边框窗口最大化时 Qt 只是把窗口拉到工作区大小（不走系统的 SW_MAXIMIZE），
     // 而且窗口最小化再从任务栏还原后，Qt 会把这个状态丢掉：窗口还是满屏大小，
@@ -388,6 +396,12 @@ ApplicationWindow {
     property bool sidebarCollapsed: false
     // 进入并排时自动收起左侧导航；退出时恢复（只在是我们收起的情况下）
     property bool splitAutoCollapsedSidebar: false
+    function toggleSidebar() {
+        var expand = !sidebarExpanded
+        sidebarManuallyExpanded = expand
+        sidebarCollapsed = !expand
+        splitAutoCollapsedSidebar = false
+    }
     property string notifiedUpdateVersion: ""
     property string gatewayRecoveryErrorText: ""
     property string gatewayRecoveryLogDirectory: ""
@@ -2890,7 +2904,9 @@ ApplicationWindow {
     Rectangle{
         id: leftContainer
         enabled: window.userSessionReady
-        width: window.userSessionReady ? (window.sidebarExpanded ? 280 : 68) : 0
+        width: !window.userSessionReady ? 0
+               : sidebarResizeHandle.resizing ? sidebarResizeHandle.resizeWidth
+               : window.sidebarExpanded ? Math.min(window.preferredSidebarWidth, window.maximumSidebarWidth) : 68
         height: parent.height
         anchors.left: parent.left
         anchors.top: parent.top
@@ -2903,6 +2919,7 @@ ApplicationWindow {
         clip: true
 
         Behavior on width {
+            enabled: !sidebarResizeHandle.resizing
             NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
         }
         Column{
@@ -2944,7 +2961,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.right: parent.right
                     visible: window.sidebarExpanded
-                    onClicked: window.sidebarCollapsed = !window.sidebarCollapsed
+                    onClicked: window.toggleSidebar()
                 }
             }
             Rectangle{
@@ -2968,7 +2985,7 @@ ApplicationWindow {
                         source: "qrc:/images/sidebarMinimalistic.png"
                         visible: !window.sidebarExpanded
                         anchors.horizontalCenter: parent.horizontalCenter
-                        onClicked: window.sidebarCollapsed = !window.sidebarCollapsed
+                        onClicked: window.toggleSidebar()
                     }
                     Column{
                         spacing: 4
@@ -3050,19 +3067,9 @@ ApplicationWindow {
                                         }
                                     }
                                 }
-                                ToolTip {
-                                    id: scheduledTaskMenuTip
+                                AppToolTip {
                                     visible: modelData === "定时任务" && selItemMouse.containsMouse
                                     text: qsTr("可设置task开机联网后定时启动")
-                                    delay: 400
-                                    background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                                    contentItem: Text {
-                                        text: scheduledTaskMenuTip.text
-                                        font.pixelSize: 14
-                                        color: Theme.textInverse
-                                        font.family: "Alibaba PuHuiTi 3.0"
-                                        wrapMode: Text.Wrap
-                                    }
                                 }
                             }
                         }
@@ -3135,19 +3142,9 @@ ApplicationWindow {
                                         }
                                     }
                                 }
-                                ToolTip {
-                                    id: scheduledTaskMenuTipCollapsed
+                                AppToolTip {
                                     visible: modelData === "定时任务" && selItemMouseCollapse.containsMouse
                                     text: qsTr("创建定时任务，让 AI 按计划自动执行")
-                                    delay: 400
-                                    background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                                    contentItem: Text {
-                                        text: scheduledTaskMenuTipCollapsed.text
-                                        font.pixelSize: 14
-                                        color: Theme.surface
-                                        font.family: "Alibaba PuHuiTi 3.0"
-                                        wrapMode: Text.Wrap
-                                    }
                                 }
                             }
                         }
@@ -3247,21 +3244,9 @@ ApplicationWindow {
                                     projectNameInput.forceActiveFocus()
                                 }
                             }
-                            ToolTip {
-                                id: projectAddTip
+                            AppToolTip {
                                 visible: projectAddMouse.containsMouse
                                 text: qsTr("新建项目")
-                                delay: 500
-                                background: Rectangle {
-                                    color: Theme.textSecondary
-                                    radius: 4
-                                }
-                                contentItem: Text {
-                                    text: projectAddTip.text
-                                    font.pixelSize: 14
-                                    color: Theme.textInverse
-                                    font.family: "Alibaba PuHuiTi 3.0"
-                                }
                             }
                         }
                     }
@@ -3961,6 +3946,63 @@ ApplicationWindow {
         }
     }
 
+    MouseArea {
+        id: sidebarResizeHandle
+        visible: window.userSessionReady
+        x: leftContainer.width - width / 2
+        width: 10
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        z: 30
+        hoverEnabled: true
+        cursorShape: Qt.SizeHorCursor
+        acceptedButtons: Qt.LeftButton
+
+        property bool resizing: false
+        property bool moved: false
+        property real pressX: 0
+        property real startWidth: 0
+        property real resizeWidth: 0
+
+        onPressed: function(mouse) {
+            pressX = mapToItem(window.contentItem, mouse.x, mouse.y).x
+            startWidth = leftContainer.width
+            resizeWidth = startWidth
+            moved = false
+            resizing = true
+        }
+        onPositionChanged: function(mouse) {
+            if (!resizing)
+                return
+            var delta = mapToItem(window.contentItem, mouse.x, mouse.y).x - pressX
+            if (Math.abs(delta) >= 3)
+                moved = true
+            resizeWidth = Math.max(68, Math.min(window.maximumSidebarWidth, startWidth + delta))
+        }
+        onReleased: {
+            if (moved) {
+                var expand = resizeWidth >= 220
+                if (expand) {
+                    window.preferredSidebarWidth = Math.round(resizeWidth)
+                    workspaceSettings.sidebarWidth = window.preferredSidebarWidth
+                }
+                window.sidebarManuallyExpanded = expand
+                window.sidebarCollapsed = !expand
+                window.splitAutoCollapsedSidebar = false
+            }
+            resizing = false
+        }
+        onCanceled: resizing = false
+
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: sidebarResizeHandle.containsMouse || sidebarResizeHandle.resizing ? 2 : 1
+            color: sidebarResizeHandle.containsMouse || sidebarResizeHandle.resizing ? Theme.textFaint : Theme.divider
+        }
+    }
+
     Rectangle{
         id:rightContainer
         anchors.top: parent.top
@@ -4322,17 +4364,18 @@ ApplicationWindow {
                 // 并排视图总开关：改 false 可以整套停用（代码保留），
                 // 拖文件夹 / Ctrl+Shift+W / 自动收起左侧导航都跟着一起失效。
                 readonly property bool splitViewEnabled: true
-                // 设计稿 1440 宽：对话 360、右栏 1080。
-                // 对话列按固定宽度（封顶 360），右栏吃掉剩余空间——这样收起左侧导航时
-                // 多出来的宽度全给右侧文件面板，而不是聊天区跟着变宽。
-                // 右侧产物栏已经并进中栏，腾出来的宽度给了对话列（上限 480）
-                readonly property int splitChatWidth: Math.max(320, Math.min(480, Math.round(width * 0.38)))
-                // 三栏：对话（固定）| 输入文件 | 产物（右侧栏）
+                // 对话区和文件工作区各保留最小宽度，窗口过窄时优先保证对话区可用。
+                property real preferredSplitChatWidth: Math.max(0, workspaceSettings.splitChatWidth)
+                readonly property real minimumSplitChatWidth: Math.min(320, width)
+                readonly property real maximumSplitChatWidth: Math.max(minimumSplitChatWidth, width - 300)
+                readonly property real splitChatWidth: Math.max(minimumSplitChatWidth,
+                    Math.min(maximumSplitChatWidth, preferredSplitChatWidth > 0
+                             ? preferredSplitChatWidth : Math.min(480, Math.round(width * 0.38))))
                 readonly property int splitArtifactsWidth: Math.max(260, Math.min(360, Math.round(width * 0.2)))
                 property bool splitMiddleCollapsed: false
-                readonly property int splitFilesWidth: splitMiddleCollapsed
+                readonly property real splitFilesWidth: splitMiddleCollapsed
                     ? 0
-                    : Math.max(300, width - splitChatWidth)
+                    : Math.max(0, width - splitChatWidth)
                 readonly property int splitPanelWidth: splitArtifactsWidth
                 // 默认停在「输入文件」：工作区一打开先能浏览/拖入文件；
                 // 打开 DICOM 时会自动切到阅片台（见 activateOfficeTab）
@@ -6763,8 +6806,8 @@ ApplicationWindow {
                 ChatWebView {
                     id: chatWebView
                     visible: newTaskRec.hasMessages
-                    anchors.top: parent.top
-                    anchors.topMargin: 16
+                    anchors.top: splitMiddleRestoreButton.visible ? splitMiddleRestoreButton.bottom : parent.top
+                    anchors.topMargin: splitMiddleRestoreButton.visible ? 8 : 16
                     anchors.bottom: chatInputContainer.top
                     anchors.bottomMargin: 8
                     anchors.left: parent.left
@@ -6964,11 +7007,68 @@ ApplicationWindow {
                         onClicked: newTaskRec.toggleSplitMiddleColumn()
                     }
 
-                    ToolTip.visible: splitRestoreMouse.containsMouse
-                    ToolTip.text: !newTaskRec.splitMode
-                                  ? qsTr("打开阅片台 / 输入文件")
-                                  : (newTaskRec.splitMiddleCollapsed
-                                     ? qsTr("展开中间栏") : qsTr("收起中间栏"))
+                    AppToolTip {
+                        visible: splitRestoreMouse.containsMouse
+                        text: !newTaskRec.splitMode
+                              ? qsTr("打开阅片台 / 输入文件")
+                              : (newTaskRec.splitMiddleCollapsed
+                                 ? qsTr("展开中间栏") : qsTr("收起中间栏"))
+                    }
+                }
+
+                MouseArea {
+                    id: splitResizeHandle
+                    visible: newTaskRec.splitMode && !newTaskRec.splitMiddleCollapsed
+                    x: splitFilesPanel.x - width / 2
+                    width: 10
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    z: 40
+                    hoverEnabled: true
+                    cursorShape: Qt.SizeHorCursor
+                    acceptedButtons: Qt.LeftButton
+
+                    property bool resizing: false
+                    property bool moved: false
+                    property real pressX: 0
+                    property real startWidth: 0
+                    property real originalPreferredWidth: 0
+
+                    onPressed: function(mouse) {
+                        pressX = mapToItem(newTaskRec, mouse.x, mouse.y).x
+                        startWidth = newTaskRec.splitChatWidth
+                        originalPreferredWidth = newTaskRec.preferredSplitChatWidth
+                        moved = false
+                        resizing = true
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!resizing)
+                            return
+                        var delta = mapToItem(newTaskRec, mouse.x, mouse.y).x - pressX
+                        if (Math.abs(delta) < 3 && !moved)
+                            return
+                        moved = true
+                        newTaskRec.preferredSplitChatWidth = Math.max(newTaskRec.minimumSplitChatWidth,
+                            Math.min(newTaskRec.maximumSplitChatWidth, startWidth + delta))
+                    }
+                    onReleased: {
+                        if (moved)
+                            workspaceSettings.splitChatWidth = Math.round(newTaskRec.preferredSplitChatWidth)
+                        resizing = false
+                    }
+                    onCanceled: {
+                        newTaskRec.preferredSplitChatWidth = originalPreferredWidth
+                        resizing = false
+                    }
+
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 2
+                        visible: splitResizeHandle.containsMouse || splitResizeHandle.resizing
+                        color: Theme.textFaint
+                    }
                 }
 
                 // ── 中间栏：输入文件（文件夹树，带连接线）─────────────────
@@ -7204,8 +7304,10 @@ ApplicationWindow {
                                     onClicked: newTaskRec.zoomSplitTree(-1)
                                 }
 
-                                ToolTip.visible: zoomOutMouse.containsMouse
-                                ToolTip.text: qsTr("缩小")
+                                AppToolTip {
+                                    visible: zoomOutMouse.containsMouse
+                                    text: qsTr("缩小")
+                                }
                             }
 
                             Text {
@@ -7240,8 +7342,10 @@ ApplicationWindow {
                                     onClicked: newTaskRec.zoomSplitTree(1)
                                 }
 
-                                ToolTip.visible: zoomInMouse.containsMouse
-                                ToolTip.text: qsTr("放大")
+                                AppToolTip {
+                                    visible: zoomInMouse.containsMouse
+                                    text: qsTr("放大")
+                                }
                             }
                         }
 
@@ -8064,8 +8168,10 @@ ApplicationWindow {
                                     }
                                 }
 
-                                ToolTip.visible: officeSidebarToggleMouse.containsMouse
-                                ToolTip.text: qsTr("收起文件面板")
+                                AppToolTip {
+                                    visible: officeSidebarToggleMouse.containsMouse
+                                    text: qsTr("收起文件面板")
+                                }
                             }
 
                             Rectangle {
@@ -8096,9 +8202,11 @@ ApplicationWindow {
                                     }
                                 }
 
-                                ToolTip.visible: officePanelMouse.containsMouse
-                                ToolTip.text: newTaskRec.officePanelMaximized
-                                              ? qsTr("缩小文件面板") : qsTr("放大文件面板")
+                                AppToolTip {
+                                    visible: officePanelMouse.containsMouse
+                                    text: newTaskRec.officePanelMaximized
+                                                  ? qsTr("缩小文件面板") : qsTr("放大文件面板")
+                                }
                             }
                         }
 
@@ -10676,22 +10784,10 @@ ApplicationWindow {
                                                  running: visible
                                                  anchors.verticalCenter: parent.verticalCenter
 
-                                                 ToolTip {
-                                                     id: expertTagInstallToolTip
+                                                 AppToolTip {
                                                      visible: expertTagInstallIndicator.visible
                                                               && expertTagInstallHover.hovered
                                                      text: qsTr("正在准备环境中")
-                                                     delay: 500
-                                                     background: Rectangle {
-                                                         color: Theme.textSecondary
-                                                         radius: 4
-                                                     }
-                                                     contentItem: Text {
-                                                         text: expertTagInstallToolTip.text
-                                                         font.pixelSize: 14
-                                                         color: Theme.surface
-                                                         font.family: "Alibaba PuHuiTi 3.0"
-                                                     }
                                                  }
                                              }
 
@@ -10767,18 +10863,9 @@ ApplicationWindow {
                                              }
                                          }
 
-                                         ToolTip {
-                                             id: chatOptionsVisualButtonToolTip
+                                         AppToolTip {
                                              visible: chatOptionsVisualButtonMouse.containsMouse && !chatOptionsPopup.visible
                                              text: qsTr("添加专家、知识库或模板")
-                                             delay: 500
-                                             background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                                             contentItem: Text {
-                                                 text: chatOptionsVisualButtonToolTip.text
-                                                 font.pixelSize: 14
-                                                 color: Theme.textInverse
-                                                 font.family: "Alibaba PuHuiTi 3.0"
-                                             }
                                          }
                                      }
                                  }
@@ -11743,25 +11830,12 @@ ApplicationWindow {
                                         color: Theme.textPrimary
                                         elide: Text.ElideRight
 
-                                        ToolTip {
+                                        AppToolTip {
                                             visible: projectDialogHover.containsMouse
                                                      && projectDialogNameLabel.truncated
                                             text: projectDialogNameLabel.text
-                                            delay: 500
                                             x: 0
                                             y: -height - 4
-                                            width: Math.min(implicitContentWidth + 20, 360)
-                                            background: Rectangle {
-                                                color: Theme.textSecondary
-                                                radius: 4
-                                            }
-                                            contentItem: Text {
-                                                text: projectDialogNameLabel.text
-                                                font.pixelSize: 14
-                                                color: Theme.textInverse
-                                                font.family: "Alibaba PuHuiTi 3.0"
-                                                wrapMode: Text.Wrap
-                                            }
                                         }
                                     }
                                     Rectangle {
@@ -12958,8 +13032,7 @@ ApplicationWindow {
                          : "transparent"
                     Behavior on color { ColorAnimation { duration: 100 } }
 
-                    ToolTip {
-                        id: wsToolTip
+                    AppToolTip {
                         visible: wsMouseArea.containsMouse && !wsPopup.visible
                                  && (dropdownSelectionWorkSpace.hasWorkspaceSelected
                                      ? (dropdownSelectionWorkSpace.pickerLocked
@@ -12968,15 +13041,6 @@ ApplicationWindow {
                         text: dropdownSelectionWorkSpace.hasWorkspaceSelected
                             ? dropdownSelectionWorkSpace.effectiveWorkspacePath
                             : qsTr("input+output储存空间")
-                        delay: 400
-                        background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                        contentItem: Text {
-                            text: wsToolTip.text
-                            font.pixelSize: 14
-                            color: Theme.surface
-                            font.family: "Alibaba PuHuiTi 3.0"
-                            wrapMode: Text.Wrap
-                        }
                     }
 
                     Row {
@@ -13131,24 +13195,11 @@ ApplicationWindow {
                                         font.family: "Alibaba PuHuiTi 3.0"
                                         color: Theme.textPrimary
                                         anchors.verticalCenter: parent.verticalCenter
-                                        ToolTip {
+                                        AppToolTip {
                                             visible: recentMouse.containsMouse && workspacePopName.truncated
                                             text: workspacePopName.text
-                                            delay: 500
                                             x: -8
                                             y: -height - 4
-                                            width: implicitContentWidth + 20
-                                            background: Rectangle {
-                                                color: Theme.textSecondary
-                                                radius: 4
-                                            }
-                                            contentItem: Text {
-                                                text: workspacePopName.text
-                                                font.pixelSize: 14
-                                                color: Theme.textInverse
-                                                font.family: "Alibaba PuHuiTi 3.0"
-                                                wrapMode: Text.Wrap
-                                            }
                                         }
                                     }
                                 }
@@ -14170,24 +14221,11 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                             horizontalAlignment: Text.AlignRight
 
-                                            ToolTip {
+                                            AppToolTip {
                                                 visible: historyErrorHover.containsMouse && historyErrorLabel.truncated
                                                 text: historyErrorLabel.text
-                                                delay: 500
                                                 x: -width + historyErrorLabel.width
                                                 y: -height - 4
-                                                width: Math.min(implicitContentWidth + 20, 360)
-                                                background: Rectangle {
-                                                    color: Theme.textSecondary
-                                                    radius: 4
-                                                }
-                                                contentItem: Text {
-                                                    text: historyErrorLabel.text
-                                                    font.pixelSize: 14
-                                                    color: Theme.textInverse
-                                                    font.family: "Alibaba PuHuiTi 3.0"
-                                                    wrapMode: Text.Wrap
-                                                }
                                             }
                                             MouseArea {
                                                 id: historyErrorHover
@@ -15220,29 +15258,12 @@ ApplicationWindow {
                                                         id: unavailableToolHover
                                                     }
 
-                                                    ToolTip {
+                                                    AppToolTip {
                                                         visible: toolCard.unavailableInCurrentBuild
                                                                  && unavailableToolHover.hovered
                                                         text: qsTr("该功能需搭配桌面一体机进行使用")
-                                                        delay: 300
                                                         x: toolSwitchArea.width - width
                                                         y: -height - 8
-                                                        width: implicitContentWidth + 24
-                                                        background: Rectangle {
-                                                            color: Theme.textSecondary
-                                                            radius: 8
-                                                        }
-                                                        contentItem: Text {
-                                                            text: qsTr("该功能需搭配桌面一体机进行使用")
-                                                            font.pixelSize: 14
-                                                            color: Theme.textInverse
-                                                            font.family: "Alibaba PuHuiTi 3.0"
-                                                            wrapMode: Text.Wrap
-                                                            leftPadding: 12
-                                                            rightPadding: 12
-                                                            topPadding: 8
-                                                            bottomPadding: 8
-                                                        }
                                                     }
 
                                                     Switch {
@@ -15303,25 +15324,12 @@ ApplicationWindow {
                                                 maximumLineCount: 1
                                                 elide: Text.ElideRight
 
-                                                ToolTip {
+                                                AppToolTip {
                                                     visible: toolDescHover.containsMouse && toolDescLabel.truncated
                                                     text: toolDescLabel.text
-                                                    delay: 500
                                                     x: 0
                                                     y: -height - 4
-                                                    width: Math.min(implicitContentWidth + 20,
-                                                                    toolsScrollView.width / 2 - 40)
-                                                    background: Rectangle {
-                                                        color: Theme.textSecondary
-                                                        radius: 4
-                                                    }
-                                                    contentItem: Text {
-                                                        text: toolDescLabel.text
-                                                        font.pixelSize: 14
-                                                        color: Theme.textInverse
-                                                        font.family: "Alibaba PuHuiTi 3.0"
-                                                        wrapMode: Text.Wrap
-                                                    }
+                                                    maximumWidth: Math.max(1, toolsScrollView.width / 2 - 40)
                                                 }
                                                 MouseArea {
                                                     id: toolDescHover
@@ -15678,18 +15686,9 @@ ApplicationWindow {
                                     }
                                 }
 
-                                ToolTip {
-                                    id: kbAddCollectionTip
+                                AppToolTip {
                                     visible: kbAddCollectionMouse.containsMouse
                                     text: qsTr("新建知识库")
-                                    delay: 400
-                                    background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                                    contentItem: Text {
-                                        text: kbAddCollectionTip.text
-                                        font.pixelSize: 14
-                                        color: Theme.textInverse
-                                        font.family: "Alibaba PuHuiTi 3.0"
-                                    }
                                 }
                             }
                         }
@@ -15907,19 +15906,9 @@ ApplicationWindow {
                                              && window.kbSelectedCollection.length > 0
                                     onClicked: kbFileDialog.open()
                                 }
-                                ToolTip {
-                                    id: kbUploadTip
+                                AppToolTip {
                                     visible: kbUploadMouse.containsMouse
                                     text: qsTr("仅支持PDF，Word，TXT，MD，XLSX格式")
-                                    delay: 400
-                                    background: Rectangle { color: Theme.tooltipBg; radius: 4 }
-                                    contentItem: Text {
-                                        text: kbUploadTip.text
-                                        font.pixelSize: 14
-                                        color: Theme.textInverse
-                                        font.family: "Alibaba PuHuiTi 3.0"
-                                        wrapMode: Text.NoWrap
-                                    }
                                 }
                             }
                         }
@@ -16030,8 +16019,10 @@ ApplicationWindow {
                                                         kbDeleteConfirm.open()
                                                     }
                                                 }
-                                                ToolTip.visible: kbDeleteMouse.containsMouse
-                                                ToolTip.text: qsTr("删除")
+                                                AppToolTip {
+                                                    visible: kbDeleteMouse.containsMouse
+                                                    text: qsTr("删除")
+                                                }
                                             }
                                         }
                                     }

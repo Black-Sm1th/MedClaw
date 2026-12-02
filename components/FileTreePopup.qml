@@ -183,6 +183,8 @@ Item {
                     backgroundColor: "transparent"
                     url: root.pageUrl
 
+                    WebToolTip {}
+
                     onLoadingChanged: function(info) {
                         if (info.status === WebEngineView.LoadSucceededStatus) {
                             root.pageReady = true

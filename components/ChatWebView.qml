@@ -145,6 +145,8 @@ Item {
         settings.webGLEnabled: true
         settings.accelerated2dCanvasEnabled: true
 
+        WebToolTip {}
+
         onLoadingChanged: function(info) {
             var status = info ? info.status : -1
             var succeeded = status === 2

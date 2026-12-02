@@ -106,34 +106,6 @@
       width: 12px;
       background: #E6E7EB;
     }
-    .turn-nav-tooltip {
-      position: fixed;
-      z-index: 1000;
-      display: block;
-      width: max-content;
-      max-width: 280px;
-      padding: 7px 10px;
-      border-radius: 6px;
-      background: rgba(0, 0, 0, 0.65) !important;
-      color: #FFFFFF !important;
-      font-size: 14px !important;
-      line-height: 19px;
-      text-align: left;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      opacity: 0;
-      visibility: hidden;
-      pointer-events: none;
-      transform: translateY(-50%);
-      transition: opacity 120ms ease, transform 120ms ease;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, .18);
-    }
-    .turn-nav-tooltip.visible {
-      opacity: 1;
-      visibility: visible;
-    }
-
     .scroll-to-bottom {
       position: fixed;
       z-index: 30;
@@ -870,7 +842,6 @@
 <body>
   <div id="app"></div>
   <nav id="turn-nav" class="turn-nav" aria-label="对话快速跳转" hidden></nav>
-  <div id="turn-nav-tooltip" class="turn-nav-tooltip" role="tooltip" aria-hidden="true"></div>
   <button id="scroll-to-bottom" class="scroll-to-bottom" type="button"
           aria-label="跳转到底部" title="跳转到底部" hidden>
     <img src="qrc:///images/bottomArrow.png" alt="" aria-hidden="true">
@@ -888,7 +859,6 @@
       var conversationRunning = false;
       var conversationEndLabel = '';
       var turnNav = document.getElementById('turn-nav');
-      var turnNavTooltip = document.getElementById('turn-nav-tooltip');
       var scrollToBottomButton = document.getElementById('scroll-to-bottom');
       var activeTurnRow = -1;
       var turnNavSignature = '';
@@ -2102,7 +2072,6 @@
       }
 
       function rebuildTurnNav() {
-        hideTurnTooltip();
         var html = [];
         var signature = [];
         for (var i = 0; i < messages.length; i++) {
@@ -2113,7 +2082,7 @@
           var label = turnLabel(msg);
           signature.push(i + ':' + label);
           html.push('<button class="turn-nav-item" type="button" data-turn-row="'
-            + i + '" data-turn-label="' + escapeAttr(label)
+            + i + '" title="' + escapeAttr(label)
             + '" aria-label="跳转到：' + escapeAttr(label) + '">');
           html.push('<span class="turn-nav-mark" aria-hidden="true"></span>');
           html.push('</button>');
@@ -2164,24 +2133,6 @@
           app.scrollTop = targetTop;
         activeTurnRow = -1;
         updateActiveTurn();
-      }
-
-      function showTurnTooltip(turn) {
-        if (!turnNavTooltip || !turn) return;
-        var label = turn.getAttribute('data-turn-label') || '';
-        if (!label) return;
-        var rect = turn.getBoundingClientRect();
-        turnNavTooltip.textContent = label;
-        turnNavTooltip.style.left = Math.round(rect.right + 8) + 'px';
-        turnNavTooltip.style.top = Math.round(rect.top + rect.height / 2) + 'px';
-        turnNavTooltip.classList.add('visible');
-        turnNavTooltip.setAttribute('aria-hidden', 'false');
-      }
-
-      function hideTurnTooltip() {
-        if (!turnNavTooltip) return;
-        turnNavTooltip.classList.remove('visible');
-        turnNavTooltip.setAttribute('aria-hidden', 'true');
       }
 
       function isNearBottom() {
@@ -2768,11 +2719,6 @@
 
       document.addEventListener('mouseover', function (event) {
         updateFileHover(fileNodeFromTarget(event.target));
-        var turn = event.target;
-        while (turn && turn !== document && !turn.getAttribute('data-turn-row'))
-          turn = turn.parentNode;
-        if (turn && turn.classList)
-          showTurnTooltip(turn);
       });
 
       document.addEventListener('mouseout', function (event) {
@@ -2780,12 +2726,6 @@
         if (file && file === hoveredFile
             && !(event.relatedTarget && file.contains(event.relatedTarget)))
           clearFileHover();
-        var turn = event.target;
-        while (turn && turn !== document && !turn.getAttribute('data-turn-row'))
-          turn = turn.parentNode;
-        if (turn && turn.classList
-            && !(event.relatedTarget && turn.contains(event.relatedTarget)))
-          hideTurnTooltip();
       });
 
       document.addEventListener('mousemove', function (event) {
@@ -2802,7 +2742,6 @@
 
       document.addEventListener('scroll', function (event) {
         clearFileHover();
-        hideTurnTooltip();
         markScrolling(event.target);
         if (event.target === app) {
           updateScrollToBottomButton();

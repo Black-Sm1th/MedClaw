@@ -28,7 +28,9 @@
         <file>components/AskUserCard.qml</file>
         <file>components/InputFileTree.qml</file>
         <file>components/PromptComposer.qml</file>
+        <file>components/AppToolTip.qml</file>
         <file>components/FilePathToolTip.qml</file>
+        <file>components/WebToolTip.qml</file>
         <file>components/MarkdownWebView.qml</file>
         <file>web/chat_view.html</file>
         <file>web/file-tree.html</file>

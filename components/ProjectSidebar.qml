@@ -178,25 +178,13 @@ Item {
                         color: Theme.textPrimary
                         elide: Text.ElideRight
 
-                        ToolTip {
+                        AppToolTip {
                             visible: projectMouse.containsMouse
                                      && projectTitleLabel.truncated
                             text: projectTitleLabel.text
-                            delay: 500
                             x: 0
                             y: -height - 4
-                            width: Math.min(implicitContentWidth + 20, 260)
-                            background: Rectangle {
-                                color: Theme.textSecondary
-                                radius: 4
-                            }
-                            contentItem: Text {
-                                text: projectTitleLabel.text
-                                font.pixelSize: 14
-                                color: Theme.textInverse
-                                font.family: "Alibaba PuHuiTi 3.0"
-                                wrapMode: Text.Wrap
-                            }
+                            maximumWidth: 260
                         }
                     }
 

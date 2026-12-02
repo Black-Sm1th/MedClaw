@@ -292,22 +292,9 @@ Item {
                         buttonHeight: 38
                         onClicked: root.openUploadDialog()
 
-                        ToolTip {
-                            id: templateUploadTip
+                        AppToolTip {
                             visible: headerUploadButton.containsMouse
                             text: qsTr("支持 word，MD，html格式")
-                            delay: 400
-                            background: Rectangle {
-                                color: Theme.textSecondary
-                                radius: 4
-                            }
-                            contentItem: Text {
-                                text: templateUploadTip.text
-                                font.pixelSize: 14
-                                font.family: "Alibaba PuHuiTi 3.0"
-                                color: Theme.surface
-                                wrapMode: Text.NoWrap
-                            }
                         }
                     }
                 }
