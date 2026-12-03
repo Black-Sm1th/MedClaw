@@ -6997,6 +6997,8 @@ ApplicationWindow {
                         height: 20
                         source: "qrc:/images/office/sidebar-collapse.svg"
                         fillMode: Image.PreserveAspectFit
+                        layer.enabled: true
+                        layer.effect: ColorOverlay { color: Theme.iconColor; cached: true }
                     }
 
                     MouseArea {
@@ -8155,6 +8157,8 @@ ApplicationWindow {
                                     width: 20; height: 20
                                     source: "qrc:/images/office/sidebar-collapse.svg"
                                     fillMode: Image.PreserveAspectFit
+                                    layer.enabled: true
+                                    layer.effect: ColorOverlay { color: Theme.iconColor; cached: true }
                                 }
 
                                 MouseArea {
@@ -20028,6 +20032,17 @@ ApplicationWindow {
                                     if (checked)
                                         workspaceSettings.closeBehavior = 0
                                 }
+                                contentItem: Text {
+                                    leftPadding: settingsMinimizeOnCloseOption.indicator && !settingsMinimizeOnCloseOption.mirrored
+                                                 ? settingsMinimizeOnCloseOption.indicator.width + settingsMinimizeOnCloseOption.spacing : 0
+                                    rightPadding: settingsMinimizeOnCloseOption.indicator && settingsMinimizeOnCloseOption.mirrored
+                                                  ? settingsMinimizeOnCloseOption.indicator.width + settingsMinimizeOnCloseOption.spacing : 0
+                                    text: settingsMinimizeOnCloseOption.text
+                                    font: settingsMinimizeOnCloseOption.font
+                                    color: Theme.textTitle
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                }
                             }
 
                             Label {
@@ -20035,7 +20050,7 @@ ApplicationWindow {
                                 text: qsTr("关闭主窗口后，软件继续在系统托盘运行。")
                                 leftPadding: 32
                                 wrapMode: Text.WordWrap
-                                font.pixelSize: 13
+                                font.pixelSize: 14
                                 color: Theme.textTertiary
                             }
 
@@ -20049,6 +20064,17 @@ ApplicationWindow {
                                     if (checked)
                                         workspaceSettings.closeBehavior = 1
                                 }
+                                contentItem: Text {
+                                    leftPadding: settingsExitOnCloseOption.indicator && !settingsExitOnCloseOption.mirrored
+                                                 ? settingsExitOnCloseOption.indicator.width + settingsExitOnCloseOption.spacing : 0
+                                    rightPadding: settingsExitOnCloseOption.indicator && settingsExitOnCloseOption.mirrored
+                                                  ? settingsExitOnCloseOption.indicator.width + settingsExitOnCloseOption.spacing : 0
+                                    text: settingsExitOnCloseOption.text
+                                    font: settingsExitOnCloseOption.font
+                                    color: Theme.textTitle
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                }
                             }
 
                             Label {
@@ -20056,7 +20082,7 @@ ApplicationWindow {
                                 text: qsTr("关闭主窗口后，退出软件并结束后台运行。")
                                 leftPadding: 32
                                 wrapMode: Text.WordWrap
-                                font.pixelSize: 13
+                                font.pixelSize: 14
                                 color: Theme.textTertiary
                             }
 
