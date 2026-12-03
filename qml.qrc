@@ -88,7 +88,6 @@
         <file>images/imaging/step-4-dark.png</file>
         <file>images/imaging/logo-dark.png</file>
         <file>images/imaging/splash-dark.png</file>
-        <file>images/imaging/splash-dark.gif</file>
         <file>images/imaging/lung.png</file>
         <file>images/imaging/domain-neuro.png</file>
         <file>images/imaging/domain-headneck.png</file>
@@ -363,5 +362,6 @@
         <file>images/template/67.png</file>
         <file>images/icon.ico</file>
         <file>images/icon-dark.ico</file>
+        <file>images/imaging/splash-dark.gif</file>
     </qresource>
 </RCC>
