@@ -3611,9 +3611,11 @@ void GatewayClient::switchCollaborationViewSession(const QString &sessionKey)
         return;
     }
 
+    const bool sessionChanged = currentUiSessionKey() != key;
     setCurrentViewSessionKeyInternal(key);
+    beginViewHistoryLoad(key, sessionChanged);
     getAgentIdentity(key);
-    loadChatHistory(key);
+    m_viewHistoryRequestId = requestChatHistory(key, 200);
     m_visibleHistoryRefreshTimer.start();
 }
 
@@ -3947,6 +3949,8 @@ void GatewayClient::setCurrentViewSessionKeyInternal(const QString &key)
     const QString trimmed = key.trimmed();
     if (m_currentViewSessionKey == trimmed)
         return;
+    m_viewHistorySessionKey.clear();
+    m_viewHistoryRequestId.clear();
     m_currentViewSessionKey = trimmed;
     emit currentViewSessionChanged();
     updateChatRunningForCurrentSession();
@@ -5267,7 +5271,7 @@ void GatewayClient::loadCronTaskConversationHistory(const QString &taskSessionKe
     const QString key = taskSessionKey.trimmed();
     const QString jobId = cronJobIdFromSessionKey(key);
     if (key.isEmpty() || jobId.isEmpty()) {
-        loadChatHistory(key);
+        m_viewHistoryRequestId = requestChatHistory(key, 200);
         return;
     }
 
@@ -5325,7 +5329,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
               });
 
     if (orderedRuns.isEmpty()) {
-        loadChatHistory(taskKey);
+        m_viewHistoryRequestId = requestChatHistory(taskKey, 200);
         return;
     }
 
@@ -5349,7 +5353,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
 }
 
 bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
-                                                const QVariantList &history)
+                                                const QVariantList &history, bool success)
 {
     const auto it = m_cronHistoryRequests.find(requestId);
     if (it == m_cronHistoryRequests.end())
@@ -5360,6 +5364,18 @@ bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
     if (pending.generation != m_cronHistoryGeneration)
         return true;
 
+    if (!success) {
+        const QString taskKey = m_cronHistoryTaskSessionKey;
+        ++m_cronHistoryGeneration;
+        m_cronHistoryPending = 0;
+        m_cronHistoryParts.clear();
+        if (taskKey == m_currentTaskSessionKey && taskKey == m_currentViewSessionKey) {
+            m_viewHistorySessionKey.clear();
+            m_viewHistoryRequestId.clear();
+            emit historyLoadFailed(taskKey);
+        }
+        return true;
+    }
     m_cronHistoryParts.insert(pending.order, history);
     if (m_cronHistoryPending > 0)
         --m_cronHistoryPending;
@@ -5370,6 +5386,8 @@ bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
         || m_cronHistoryTaskSessionKey != m_currentViewSessionKey) {
         return true;
     }
+    m_viewHistorySessionKey.clear();
+    m_viewHistoryRequestId.clear();
 
     QVariantList merged;
     for (auto part = m_cronHistoryParts.cbegin();
@@ -6102,6 +6120,13 @@ void GatewayClient::beginGatewayConnection(const QString &url)
     m_userRequestedDisconnect = false;
     m_visibleHistoryRefreshTimer.stop();
     m_visibleHistoryRefreshReqSessions.clear();
+    m_toolResultRefreshReqSessions.clear();
+    m_viewHistorySessionKey.clear();
+    m_viewHistoryRequestId.clear();
+    m_chatHistoryReqSessions.clear();
+    m_cronConversationRunsRequests.clear();
+    m_cronHistoryRequests.clear();
+    ++m_cronHistoryGeneration;
     m_lastConnectedWsUrl = url;
     if (!fromAuto)
         m_autoReconnectFailureCount = 0;
@@ -6304,6 +6329,11 @@ void GatewayClient::onDisconnected()
     m_visibleHistoryRefreshReqSessions.clear();
     m_toolResultRefreshReqSessions.clear();
     m_chatHistoryReqSessions.clear();
+    m_viewHistorySessionKey.clear();
+    m_viewHistoryRequestId.clear();
+    m_cronConversationRunsRequests.clear();
+    m_cronHistoryRequests.clear();
+    ++m_cronHistoryGeneration;
     qInfo().noquote() << "[KB-INIT][Gateway] websocket disconnected"
                       << "previousState=" << static_cast<int>(prevState)
                       << "kbUserTag=" << knowledgeBaseDiagnosticUserTag(m_knowledgeBaseDataDirUserId)
@@ -7104,13 +7134,20 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             && failedCronRuns.generation == m_cronHistoryGeneration
             && failedCronRuns.taskSessionKey == m_currentTaskSessionKey
             && failedCronRuns.taskSessionKey == m_currentViewSessionKey) {
-            loadChatHistory(failedCronRuns.taskSessionKey);
+            m_viewHistoryRequestId = requestChatHistory(failedCronRuns.taskSessionKey, 200);
         }
-        completeCronTaskHistoryPart(id, QVariantList());
+        completeCronTaskHistoryPart(id, QVariantList(), false);
         const QString failedChatSession = m_chatSendReqSession.take(id);
         m_toolResultRefreshReqSessions.remove(id);
         m_visibleHistoryRefreshReqSessions.remove(id);
         m_chatHistoryReqSessions.remove(id);
+        if (id == m_viewHistoryRequestId && !m_viewHistorySessionKey.isEmpty()) {
+            const QString failedSession = m_viewHistorySessionKey;
+            m_viewHistorySessionKey.clear();
+            m_viewHistoryRequestId.clear();
+            if (failedSession == currentUiSessionKey())
+                emit historyLoadFailed(failedSession);
+        }
         if (method == QLatin1String("chat.history"))
             return;
         if (!failedChatSession.isEmpty()) {
@@ -7357,6 +7394,8 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
 
     // messages.list 响应 → 委托 WsSession 解析 + 发射历史加载信号
     if (method == QLatin1String("messages.list")) {
+        if (!m_viewHistorySessionKey.isEmpty())
+            return;
         int messageCount = payload.value(QStringLiteral("messages")).toArray().size();
         if (messageCount == 0)
             messageCount = payload.value(QStringLiteral("items")).toArray().size();
@@ -7613,7 +7652,7 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             const QString requestSession = !refreshSession.isEmpty()
                 ? refreshSession : toolResultSession;
             const QString currentView = currentUiSessionKey();
-            if (requestSession == currentView) {
+            if (requestSession == currentView && m_viewHistorySessionKey != currentView) {
                 QVariantList visible = history;
                 if (currentView == m_currentTaskSessionKey)
                     visible = filterControllerHistory(history);
@@ -7625,8 +7664,14 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
 
         const QString historySession = m_chatHistoryReqSessions.take(id);
         const QString currentView = currentUiSessionKey();
-        if (!historySession.isEmpty() && historySession != currentView)
+        if (historySession.isEmpty() || historySession != currentView)
             return;
+        if (m_viewHistorySessionKey == currentView) {
+            if (id != m_viewHistoryRequestId)
+                return;
+            m_viewHistorySessionKey.clear();
+            m_viewHistoryRequestId.clear();
+        }
 
         QVariantList visible = history;
         if (currentView == m_currentTaskSessionKey)
@@ -9358,6 +9403,7 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
         return;
     }
 
+    const bool sessionChanged = currentUiSessionKey() != key;
     markTaskSessionRead(key);
 
     m_toolResultRefreshTimer.stop();
@@ -9369,6 +9415,7 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
     m_session.setCurrentSessionKey(key);
     setCurrentTaskSessionKeyInternal(key);
     setCurrentViewSessionKeyInternal(key);
+    beginViewHistoryLoad(key, sessionChanged);
     updateChatRunningForCurrentSession();
     emit currentSessionChanged();
 
@@ -9379,9 +9426,10 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
     if (cronTaskRoot) {
         loadCronTaskConversationHistory(key);
     } else if (localCronPlaceholder) {
+        m_viewHistorySessionKey.clear();
         emit historyLoaded(QVariantList());
     } else {
-        loadChatHistory(key);
+        m_viewHistoryRequestId = requestChatHistory(key, 200);
     }
     refreshSessions();
     if (localCronPlaceholder)
@@ -9417,6 +9465,7 @@ void GatewayClient::applyAgentSwitch(const QString &agentId, bool shouldLoadHist
     m_toolResultRefreshTimer.stop();
 
     const QString sessionKey = resolveChatSessionKeyForAgentId(agentId.trimmed());
+    const bool sessionChanged = currentUiSessionKey() != sessionKey;
 
     qDebug().noquote() << "[Gateway] switchAgent:" << agentId
                        << "sessionKey:" << sessionKey
@@ -9429,8 +9478,10 @@ void GatewayClient::applyAgentSwitch(const QString &agentId, bool shouldLoadHist
     emit currentSessionChanged();
 
     getAgentIdentity(sessionKey);
-    if (shouldLoadHistory)
-        loadChatHistory(sessionKey);
+    if (shouldLoadHistory && !sessionKey.isEmpty()) {
+        beginViewHistoryLoad(sessionKey, sessionChanged);
+        m_viewHistoryRequestId = requestChatHistory(sessionKey, 200);
+    }
     refreshSessions();
     if (!m_pendingSessionModelId.isEmpty())
         patchSessionModel(m_pendingSessionModelId);
@@ -9456,17 +9507,46 @@ void GatewayClient::getAgentIdentity(const QString &sessionKey)
  */
 void GatewayClient::loadChatHistory(const QString &sessionKey, int limit)
 {
-    if (m_state != Connected) return;
+    requestChatHistory(sessionKey, limit);
+}
+
+void GatewayClient::beginViewHistoryLoad(const QString &sessionKey, bool sessionChanged)
+{
+    // Responses from a previous visit to the same session must not replace
+    // the result of the request started by this selection.
+    for (auto *requests : { &m_chatHistoryReqSessions,
+                            &m_visibleHistoryRefreshReqSessions,
+                            &m_toolResultRefreshReqSessions }) {
+        for (auto it = requests->begin(); it != requests->end();) {
+            if (it.value() == sessionKey)
+                it = requests->erase(it);
+            else
+                ++it;
+        }
+    }
+    ++m_cronHistoryGeneration;
+    m_cronHistoryTaskSessionKey.clear();
+    m_cronHistoryParts.clear();
+    m_cronHistoryPending = 0;
+    m_viewHistorySessionKey = sessionKey;
+    m_viewHistoryRequestId.clear();
+    emit historyLoadStarted(sessionKey, sessionChanged);
+}
+
+QString GatewayClient::requestChatHistory(const QString &sessionKey, int limit)
+{
+    if (m_state != Connected) return QString();
     const QString key = sessionKey.isEmpty()
         ? m_session.currentSessionKey() : sessionKey;
     if (key.trimmed().isEmpty())
-        return;
+        return QString();
     const QString reqId = sendRequest(QStringLiteral("chat.history"),
                 m_session.buildChatHistoryParams(key, limit));
     if (!reqId.isEmpty())
         m_chatHistoryReqSessions.insert(reqId, key);
     if (key == currentUiSessionKey() && m_state == Connected)
         m_visibleHistoryRefreshTimer.start();
+    return reqId;
 }
 
 /**
