@@ -667,6 +667,8 @@ signals:
     void currentViewSessionChanged();                        ///< 当前查看会话切换
     void collaborationParticipantsChanged();                 ///< 协作参与者列表更新
     void sessionCreated();                                   ///< 新会话创建成功
+    void historyLoadStarted(const QString &sessionKey, bool sessionChanged);
+    void historyLoadFailed(const QString &sessionKey);
     void historyLoaded(const QVariantList &messages);        ///< 历史消息加载完成
     void conversationHistoryRefreshed(const QVariantList &messages); ///< 当前会话历史增量刷新
 
@@ -978,7 +980,7 @@ private:
     void startCronTaskHistoryMerge(const QString &taskSessionKey,
                                    const QVariantList &runs);
     bool completeCronTaskHistoryPart(const QString &requestId,
-                                     const QVariantList &history);
+                                     const QVariantList &history, bool success = true);
     void rememberCronToolCall(const QString &toolName,
                               const QString &toolArgs,
                               const QString &toolCallId);
@@ -1037,6 +1039,7 @@ private:
 
     // ── 请求追踪 ──
     QMap<QString, QString> m_pendingRequests; ///< 待处理请求映射（requestId → 方法名）
+    bool m_sessionsRefreshPending = false;
 
     // ── 子类实例 ──
     WsConfig m_config;               ///< 配置类：连接参数、设备密钥
@@ -1142,6 +1145,7 @@ private:
     quint64 m_cronHistoryGeneration = 0;
     QString m_cronHistoryTaskSessionKey;
     int m_cronHistoryPending = 0;
+    bool m_cronHistoryHadError = false;
     struct PendingCronToolCall
     {
         QString toolName;

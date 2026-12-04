@@ -3611,9 +3611,12 @@ void GatewayClient::switchCollaborationViewSession(const QString &sessionKey)
         return;
     }
 
+    const bool sessionChanged = currentUiSessionKey() != key;
     setCurrentViewSessionKeyInternal(key);
+    emit historyLoadStarted(key, sessionChanged);
     getAgentIdentity(key);
-    loadChatHistory(key);
+    if (!m_chatHistoryReqSessions.values().contains(key))
+        loadChatHistory(key);
     m_visibleHistoryRefreshTimer.start();
 }
 
@@ -5333,6 +5336,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
     m_cronHistoryTaskSessionKey = taskKey;
     m_cronHistoryParts.clear();
     m_cronHistoryPending = orderedRuns.size();
+    m_cronHistoryHadError = false;
 
     for (int i = 0; i < orderedRuns.size(); ++i) {
         const QString sessionKey = orderedRuns.at(i).toMap()
@@ -5349,7 +5353,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
 }
 
 bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
-                                                const QVariantList &history)
+                                                const QVariantList &history, bool success)
 {
     const auto it = m_cronHistoryRequests.find(requestId);
     if (it == m_cronHistoryRequests.end())
@@ -5360,6 +5364,7 @@ bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
     if (pending.generation != m_cronHistoryGeneration)
         return true;
 
+    m_cronHistoryHadError = m_cronHistoryHadError || !success;
     m_cronHistoryParts.insert(pending.order, history);
     if (m_cronHistoryPending > 0)
         --m_cronHistoryPending;
@@ -5368,6 +5373,11 @@ bool GatewayClient::completeCronTaskHistoryPart(const QString &requestId,
 
     if (m_cronHistoryTaskSessionKey != m_currentTaskSessionKey
         || m_cronHistoryTaskSessionKey != m_currentViewSessionKey) {
+        return true;
+    }
+
+    if (m_cronHistoryHadError) {
+        emit historyLoadFailed(m_cronHistoryTaskSessionKey);
         return true;
     }
 
@@ -6102,6 +6112,11 @@ void GatewayClient::beginGatewayConnection(const QString &url)
     m_userRequestedDisconnect = false;
     m_visibleHistoryRefreshTimer.stop();
     m_visibleHistoryRefreshReqSessions.clear();
+    m_toolResultRefreshReqSessions.clear();
+    m_chatHistoryReqSessions.clear();
+    m_cronConversationRunsRequests.clear();
+    m_cronHistoryRequests.clear();
+    ++m_cronHistoryGeneration;
     m_lastConnectedWsUrl = url;
     if (!fromAuto)
         m_autoReconnectFailureCount = 0;
@@ -6113,6 +6128,7 @@ void GatewayClient::beginGatewayConnection(const QString &url)
 
     m_challengeNonce.clear();
     m_pendingRequests.clear();
+    m_sessionsRefreshPending = false;
     m_pendingCronToolCalls.clear();
     m_pendingCreatedSessionMessages.clear();
     m_pendingSessionOutputPatches.clear();
@@ -6304,6 +6320,9 @@ void GatewayClient::onDisconnected()
     m_visibleHistoryRefreshReqSessions.clear();
     m_toolResultRefreshReqSessions.clear();
     m_chatHistoryReqSessions.clear();
+    m_cronConversationRunsRequests.clear();
+    m_cronHistoryRequests.clear();
+    ++m_cronHistoryGeneration;
     qInfo().noquote() << "[KB-INIT][Gateway] websocket disconnected"
                       << "previousState=" << static_cast<int>(prevState)
                       << "kbUserTag=" << knowledgeBaseDiagnosticUserTag(m_knowledgeBaseDataDirUserId)
@@ -6315,6 +6334,7 @@ void GatewayClient::onDisconnected()
 
     m_session.setStreaming(false);
     m_pendingRequests.clear();
+    m_sessionsRefreshPending = false;
     m_pendingCronToolCalls.clear();
     m_pendingCreatedSessionMessages.clear();
     m_pendingSessionOutputPatches.clear();
@@ -7045,6 +7065,10 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         if (errMsg.isEmpty())
             errMsg = QStringLiteral("Request failed (ok=false)");
         qWarning() << "[Gateway] error" << method << "id=" << id << errMsg;
+        if (method == QLatin1String("sessions.list") && m_sessionsRefreshPending) {
+            m_sessionsRefreshPending = false;
+            refreshSessions();
+        }
         if (method == QLatin1String("config.get")
             || id == m_pendingKnowledgeBaseConfigMutationReqId) {
             qWarning().noquote() << "[KB-INIT][Gateway] RPC failed"
@@ -7106,11 +7130,16 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             && failedCronRuns.taskSessionKey == m_currentViewSessionKey) {
             loadChatHistory(failedCronRuns.taskSessionKey);
         }
-        completeCronTaskHistoryPart(id, QVariantList());
+        completeCronTaskHistoryPart(id, QVariantList(), false);
         const QString failedChatSession = m_chatSendReqSession.take(id);
         m_toolResultRefreshReqSessions.remove(id);
         m_visibleHistoryRefreshReqSessions.remove(id);
-        m_chatHistoryReqSessions.remove(id);
+        const QString failedHistorySession = m_chatHistoryReqSessions.take(id);
+        if (!failedHistorySession.isEmpty()
+            && failedHistorySession == currentUiSessionKey()
+            && !m_chatHistoryReqSessions.values().contains(failedHistorySession)) {
+            emit historyLoadFailed(failedHistorySession);
+        }
         if (method == QLatin1String("chat.history"))
             return;
         if (!failedChatSession.isEmpty()) {
@@ -7322,6 +7351,10 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             emit agentListChanged();
         // 不在此处拉侧栏首句：点击任务会 refreshSessions → 若这里全量 chat.history
         // 会对每个 agent 发请求并多次 agentListChanged，列表会像「每次刷新」。
+        if (m_sessionsRefreshPending) {
+            m_sessionsRefreshPending = false;
+            refreshSessions();
+        }
         return;
     }
 
@@ -8291,6 +8324,10 @@ void GatewayClient::loadHistory()
 void GatewayClient::refreshSessions()
 {
     if (m_state != Connected) return;
+    if (m_pendingRequests.values().contains(QStringLiteral("sessions.list"))) {
+        m_sessionsRefreshPending = true;
+        return;
+    }
     sendRequest(QStringLiteral("sessions.list"),
                 m_session.buildListSessionsParams());
 }
@@ -9358,6 +9395,7 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
         return;
     }
 
+    const bool sessionChanged = currentUiSessionKey() != key;
     markTaskSessionRead(key);
 
     m_toolResultRefreshTimer.stop();
@@ -9369,6 +9407,7 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
     m_session.setCurrentSessionKey(key);
     setCurrentTaskSessionKeyInternal(key);
     setCurrentViewSessionKeyInternal(key);
+    emit historyLoadStarted(key, sessionChanged);
     updateChatRunningForCurrentSession();
     emit currentSessionChanged();
 
@@ -9380,10 +9419,11 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
         loadCronTaskConversationHistory(key);
     } else if (localCronPlaceholder) {
         emit historyLoaded(QVariantList());
-    } else {
+    } else if (!m_chatHistoryReqSessions.values().contains(key)) {
         loadChatHistory(key);
     }
-    refreshSessions();
+    if (!m_pendingRequests.values().contains(QStringLiteral("sessions.list")))
+        refreshSessions();
     if (localCronPlaceholder)
         patchSessionModel(QString());
     else if (!m_pendingSessionModelId.isEmpty())
@@ -9417,6 +9457,7 @@ void GatewayClient::applyAgentSwitch(const QString &agentId, bool shouldLoadHist
     m_toolResultRefreshTimer.stop();
 
     const QString sessionKey = resolveChatSessionKeyForAgentId(agentId.trimmed());
+    const bool sessionChanged = currentUiSessionKey() != sessionKey;
 
     qDebug().noquote() << "[Gateway] switchAgent:" << agentId
                        << "sessionKey:" << sessionKey
@@ -9429,8 +9470,11 @@ void GatewayClient::applyAgentSwitch(const QString &agentId, bool shouldLoadHist
     emit currentSessionChanged();
 
     getAgentIdentity(sessionKey);
-    if (shouldLoadHistory)
-        loadChatHistory(sessionKey);
+    if (shouldLoadHistory && !sessionKey.isEmpty()) {
+        emit historyLoadStarted(sessionKey, sessionChanged);
+        if (!m_chatHistoryReqSessions.values().contains(sessionKey))
+            loadChatHistory(sessionKey);
+    }
     refreshSessions();
     if (!m_pendingSessionModelId.isEmpty())
         patchSessionModel(m_pendingSessionModelId);
