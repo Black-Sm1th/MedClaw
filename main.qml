@@ -1049,8 +1049,26 @@ ApplicationWindow {
             { title: "舆情/ESG风险扫描", expr: "0 7,13,19 * * *", prompt: "搜索持仓标的负面舆情：产品安全/环境处罚/劳动纠纷/监管调查/财务造假嫌疑/高管负面，按事件严重程度1-5分评级，4分及以上立即推送预警" }
         ] }
     ]
+    // 影像版「自动化任务灵感」卡片，对应设计稿 5581-37707：
+    // 前 6 项为设备管理 / 后处理，后 8 项为放射科影像流程
+    readonly property var imagingCronTemplates: [
+        { title: "每日设备巡检派单", expr: "0 7 * * *", prompt: "从设备管理系统中提取今日需巡检设备清单(按科室分组)，生成巡检工单：设备编码/名称/科室/巡检项目/上次巡检日期/指派工程师，急救类优先标注" },
+        { title: "预防性维护到期预警", expr: "0 8 * * *", prompt: "扫描所有设备 PM计划，筛选未来7天到期的PM任务：≤3天标记[紧急]，≤7天标记[预警]，列出设备名称/科室/PM内容/计划日期/负责工程师" },
+        { title: "设备维修工单闭环追踪", expr: "0 8,16 * * *", prompt: "查询设备管理系统的报修工单状态：待派单/维修中/待验收/已完成/超时未关闭，按工程师统计完成数和平均响应时间，超48h未关闭工单标记[升级]，生成周度故障类型分析" },
+        { title: "计量校准到期提醒", expr: "0 8 * * 1", prompt: "提取所有计量设备校准证书有效期，筛选未来30天到期设备：设备名称/型号/序列号/上次校准日期/到期日/是否强检，到期≤14天标记[紧急停用风险]" },
+        { title: "医疗器械不良事件", expr: "0 10 * * 1", prompt: "汇总上周所有科室上报的医疗器械不良事件：事件类型/设备型号/严重程度分级/根因分析完成情况/是否上报MDR系统，严重事件标记[立即关注]" },
+        { title: "后处理分析分类", expr: "0 19 * * *", prompt: "从后处理工作站汇总当日任务：按 MPR / MIP / VR / CPR / 冠脉 / 灌注等类型分组，统计各类型完成量、平均耗时、失败与重做例数、超时未完成项，生成分类明细表并标记待跟进项" },
+        { title: "夜间病例处理流水线", expr: "0 2 * * *", prompt: "[触发] 每日 02:00 执行，避开 PACS 白天负载高峰。\n[输入] PACS 定时导出落盘目录，按病例子目录组织；系统不直连 PACS。\n[盘点判定] 识别模态（CT / MR / DR / 超声 / 其他）、序列数、是否混序列、是否缺层、是否为压缩传输语法。\n[分流] 压缩序列先解压；未去标识先去标识；混序列 / 多帧 / 二维片自动拦截，不强行拼接体数据。\n[处理链路] DICOM → NIfTI 底图（保留空间信息）→ 分割 → 掩膜质控 → 影像组学特征提取 → 单病例 HTML 报告 → 累积数据库追加。\n[分割路由] 腹部 → RADAR 器官分割 + 疾病概率；胸部 → 肺 / 骨 / 空气 / 体轮廓解剖分割；已有 AI 掩膜 → 验收落盘。\n[质控硬规则] 掩膜与底图网格必须一致，不一致直接入失败清单，不做隐式重采样。\n[失败策略] 单例失败不阻断后续病例，异常仅进入带原因的失败清单。\n[产出] 病例目录、晨报 HTML（当日例数 / 成功例数 / 失败原因前三项）、累积数据库增量。\n[晨间查看] 仅需核对晨报三项核心数字。" },
+        { title: "影像质控周报", expr: "0 7 * * 1", prompt: "[触发] 每周一 07:00。\n[统计粒度] 按 设备 × 序列 分组。\n[指标] 层厚异常、层间距异常、缺层比例、混序列比例、压缩传输语法占比、噪声水平、CT 值分布漂移。\n[基线比对] 与上周基线对比，任一指标偏移超阈值即触发告警。\n[告警规则示例] 某设备腹部平扫噪声连续两周上升 → 提示球管老化或协议被改动。\n[边界] 关注设备与扫描协议，不涉及诊断本身。\n[产出] 质控周报 HTML（可直交技师长）、可留痕质控台账。\n[价值] 在图像质量影响诊断之前发现问题。" },
+        { title: "科研队列月报", expr: "0 9 1 * *", prompt: "[触发] 每月 1 日。\n[数据源] 从累积特征库重新计算，非人工录入。\n[统计指标] 入组例数、病种分布、设备分布、病灶体积分布、组学特征完整率、缺失病例清单。\n[趋势图] 月度入组量、阳性率、平均体积变化。\n[产出] 自包含 HTML 报告 → 转 PDF 归档；附本月需补做病例清单。\n[价值] 月报无需人工撰写，数字可追溯至每一例。" },
+        { title: "文献与指南雷达", expr: "0 8 * * 1", prompt: "[触发] 每周一 08:00。\n[检索主题] 影像组学、影像基础模型、低剂量 CT、人工智能三类证。\n[时间窗] 近七天。\n[排序] 按引用数与期刊分层。\n[链接] 输出可直接点击的文献链接，非裸 PMID。\n[深度分析] 对高影响力新文追溯其参考文献与被引关系，判断是否为实质性突破。\n[去重] 与已有知识库比对，仅报告增量内容。\n[产出] 周报 HTML；关键条目可选推送至工作群。" },
+        { title: "随访对比检测", expr: "30 3 * * *", prompt: "[触发] 事件驱动，每日扫描一次收件目录。\n[触发条件] 检测到同一患者新的随访 CT。\n[流程] 与基线匹配 → 刚性配准 → 输出配准误差与体积差 → 生成含叠加配图的随访对比报告 → 累积至随访表。\n[告警] 体积增长率超阈值当日告警。\n[边界] 仅输出数值与图像，不撰写临床判断用语，解读结论留予医师。\n[产出] 随访对比报告（叠加配图）、随访表、超阈值告警。" },
+        { title: "合规抽查（去标识与 PHI 残留）", expr: "0 10 1 * *", prompt: "[触发] 每月执行一次。\n[抽样] 从归档池随机抽取若干例。\n[检查项 1] 头字段是否含 PHI —— 仅报告“有 / 无”，不打印具体值。\n[检查项 2] 扫描外发目录与共享盘，检查是否存在未去标识文件流出。\n[产出] 合规检查单（抽查批次、例数、问题例数）、可追溯合规台账。\n[适用场景] 数据外发、多中心合作、伦理审查。" },
+        { title: "工具链健康巡检", expr: "0 18 * * 5", prompt: "[触发] 每周五 18:00。\n[模式] 只检测，不做变更。\n[检测项] 容器环境、镜像、许可文件、磁盘余量；推理服务连通性、GPU 可用性、磁盘增长趋势。\n[目标] 提前预警，避免次周开工发现镜像缺失 / 许可过期 / 磁盘写满。\n[产出] 健康巡检报告，异常项分级预警。" },
+        { title: "报告结构化抽取与疾病谱趋势", expr: "0 6 * * *", prompt: "[触发] 每日执行。\n[输入] 新产生的报告文本。\n[抽取字段] 部位、大小、密度、形态等结构化字段。\n[累积] 写入结构化表。\n[趋势输出] 月度疾病谱、阳性率、描述用语规范性趋势。\n[反向核验] 核验某类描述是否遗漏关键要素。\n[产出] 结构化字段表、疾病谱趋势报告。" }
+    ]
     readonly property var cronTemplateCategories: imagingEdition
-                                                  ? [allCronTemplateCategories[3]]
+                                                  ? [{ name: "医学影像", imageCategory: 4, tasks: imagingCronTemplates }]
                                                   : governmentEdition
                                                   ? [allCronTemplateCategories[1], allCronTemplateCategories[4]]
                                                   : allCronTemplateCategories
@@ -6914,7 +6932,10 @@ ApplicationWindow {
                             anchors.horizontalCenter: parent.horizontalCenter
                             width: 114
                             height: 86
-                            source: "qrc:/images/imaging/drag-drop-files.png"
+                            // 深色用设计稿 5581-36953 的暗底版（透明底），
+                            // 浅色版是白底实心图，深色下会露出一整块白卡
+                            source: Theme.dark ? "qrc:/images/imaging/drag-drop-files-dark.png"
+                                               : "qrc:/images/imaging/drag-drop-files.png"
                             sourceSize: Qt.size(228, 172)
                             fillMode: Image.PreserveAspectFit
                         }
@@ -13552,125 +13573,88 @@ ApplicationWindow {
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: {
                                                         window.selectedCronTemplateCategory = index
-                                                        cronTemplateCardsFlick.contentX = 0
                                                     }
                                                 }
                                             }
                                         }
                                     }
 
-                                    Flickable {
-                                        id: cronTemplateCardsFlick
+                                    Flow {
+                                        id: cronTemplateCardsFlow
                                         width: parent.width
-                                        height: 114
-                                        clip: true
-                                        contentWidth: cronTemplateCardsRow.width
-                                        contentHeight: cronTemplateCardsRow.height
-                                        boundsBehavior: Flickable.StopAtBounds
-                                        interactive: contentWidth > width
-                                        flickableDirection: Flickable.HorizontalFlick
+                                        height: childrenRect.height
+                                        spacing: 16
 
-                                        ScrollBar.horizontal: ScrollBar {
-                                            policy: cronTemplateCardsFlick.contentWidth > cronTemplateCardsFlick.width
-                                                    ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-                                        }
+                                        Repeater {
+                                            model: window.cronTemplateCategories[window.selectedCronTemplateCategory].tasks
+                                            delegate: Item {
+                                                id: cronTemplateCard
+                                                property var task: modelData
+                                                width: 195
+                                                height: 100
 
-                                        Row {
-                                            id: cronTemplateCardsRow
-                                            spacing: 16
-                                            height: 100
-
-                                            Repeater {
-                                                model: window.cronTemplateCategories[window.selectedCronTemplateCategory].tasks
-                                                delegate: Item {
-                                                    id: cronTemplateCard
-                                                    property var task: modelData
-                                                    // 深色 + 影像版：设计稿（5581-37683）的卡片是「渐变底 + 图标 + 标题」，
-                                                    // 不再是浅色那张白底合成图
-                                                    readonly property bool darkCard:
-                                                        window.imagingEdition && Theme.dark
+                                                // 影像版：设计稿 5581-37707 的合成卡片
+                                                CronTemplateCard {
+                                                    anchors.fill: parent
+                                                    visible: window.imagingEdition
                                                     width: 195
                                                     height: 100
+                                                    task: cronTemplateCard.task
+                                                    iconIndex: index + 1
+                                                    darkCard: Theme.dark
+                                                    onClicked: window.openCronTemplate(cronTemplateCard.task)
+                                                }
 
-                                                    DropShadow {
-                                                        anchors.fill: cardImage
-                                                        source: cardImage
-                                                        horizontalOffset: 0
-                                                        verticalOffset: 6
-                                                        radius: 14
-                                                        samples: 29
-                                                        color: "#26000000"
-                                                        visible: templateMouse.containsMouse
-                                                                 && !cronTemplateCard.darkCard
+                                                // 其他产品线沿用整张图片卡
+                                                DropShadow {
+                                                    anchors.fill: classicCardImage
+                                                    source: classicCardImage
+                                                    horizontalOffset: 0
+                                                    verticalOffset: 6
+                                                    radius: 14
+                                                    samples: 29
+                                                    color: "#26000000"
+                                                    visible: !window.imagingEdition && classicMouse.containsMouse
+                                                }
+
+                                                Image {
+                                                    id: classicCardImage
+                                                    anchors.fill: parent
+                                                    visible: !window.imagingEdition
+                                                    // 影像版走 CronTemplateCard，这里别再绑图片：
+                                                    // visible=false 仍会加载 source，影像版 14 个任务只有 5 张图，会刷 Cannot open 警告
+                                                    source: window.imagingEdition ? ""
+                                                            : "qrc:/images/cron/"
+                                                              + window.cronTemplateCategories[window.selectedCronTemplateCategory].imageCategory
+                                                              + "-" + (index + 1) + ".png"
+                                                }
+
+                                                Rectangle {
+                                                    width: 52
+                                                    height: 28
+                                                    radius: 8
+                                                    anchors.right: parent.right
+                                                    anchors.top: parent.top
+                                                    anchors.rightMargin: 16
+                                                    anchors.topMargin: 16
+                                                    color: classicMouse.pressed ? Theme.accentPressed : Theme.accent
+                                                    visible: !window.imagingEdition && classicMouse.containsMouse
+                                                    z: 2
+                                                    Label {
+                                                        anchors.centerIn: parent
+                                                        text: qsTr("使用")
+                                                        font.pixelSize: 14
+                                                        color: Theme.textInverse
                                                     }
+                                                }
 
-                                                    Image {
-                                                        id: cardImage
-                                                        anchors.fill: parent
-                                                        visible: !cronTemplateCard.darkCard
-                                                        source: "qrc:/images/cron/"
-                                                                + window.cronTemplateCategories[window.selectedCronTemplateCategory].imageCategory
-                                                                + "-" + (index + 1) + ".png"
-                                                    }
-
-                                                    Rectangle {
-                                                        visible: cronTemplateCard.darkCard
-                                                        anchors.fill: parent
-                                                        radius: 12
-                                                        border.width: 1
-                                                        border.color: "#262B30"
-                                                        gradient: Gradient {
-                                                            orientation: Gradient.Vertical
-                                                            GradientStop { position: 0.0; color: "#162C4B" }
-                                                            GradientStop { position: 0.3; color: "#00000000" }
-                                                        }
-
-                                                        Image {
-                                                            x: 17
-                                                            y: 17
-                                                            width: 30
-                                                            height: 30
-                                                            source: "qrc:/images/cron/4-" + (index + 1) + "-icon-dark.png"
-                                                            sourceSize: Qt.size(120, 120)
-                                                            fillMode: Image.PreserveAspectFit
-                                                        }
-                                                        Label {
-                                                            x: 17
-                                                            y: 59
-                                                            width: parent.width - 34
-                                                            text: cronTemplateCard.task.title
-                                                            font.pixelSize: 16
-                                                            color: "#FFFFFF"
-                                                            elide: Text.ElideRight
-                                                        }
-                                                    }
-
-                                                    Rectangle {
-                                                        width: 52
-                                                        height: 28
-                                                        radius: 8
-                                                        anchors.right: parent.right
-                                                        anchors.top: parent.top
-                                                        anchors.rightMargin: 16
-                                                        anchors.topMargin: 16
-                                                        color: templateMouse.pressed ? Theme.accentPressed : Theme.accent
-                                                        visible: templateMouse.containsMouse
-                                                        z: 2
-                                                        Label {
-                                                            anchors.centerIn: parent
-                                                            text: qsTr("使用")
-                                                            font.pixelSize: 14
-                                                            color: Theme.textInverse
-                                                        }
-                                                    }
-
-                                                    MouseArea {
-                                                        id: templateMouse
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: window.openCronTemplate(cronTemplateCard.task)
-                                                    }
+                                                MouseArea {
+                                                    id: classicMouse
+                                                    anchors.fill: parent
+                                                    enabled: !window.imagingEdition
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: window.openCronTemplate(cronTemplateCard.task)
                                                 }
                                             }
                                         }
@@ -16660,8 +16644,8 @@ ApplicationWindow {
 
             Rectangle {
                 id: cronIdeaDialogCard
-                width: Math.min(980, parent.width - 64)
-                height: Math.min(440, parent.height - 80)
+                width: Math.min(1120, parent.width - 64)
+                height: Math.min(480, parent.height - 80)
                 anchors.centerIn: parent
                 radius: 16
                 color: Theme.surface
@@ -16759,28 +16743,36 @@ ApplicationWindow {
                         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                         ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
-                        Grid {
-                            id: cronIdeaCardsGrid
+                        Flow {
+                            id: cronIdeaCardsFlow
                             width: cronIdeaCardsScroll.width
-                            property int cardColumns: Math.max(1, Math.min(5,
-                                Math.floor((width + spacing) / 100)))
-                            property real cardWidth: (width - (cardColumns - 1) * spacing) / cardColumns
-                            property real cardHeight: cardWidth * 100 / 196
-                            columns: cardColumns
-                            spacing: 14
-                            height: Math.ceil(window.cronTemplateCategories[window.selectedCronTemplateCategory].tasks.length
-                                              / cardColumns) * cardHeight
-                                    + Math.max(0, Math.ceil(window.cronTemplateCategories[window.selectedCronTemplateCategory].tasks.length
-                                                          / cardColumns) - 1) * spacing
+                            height: childrenRect.height
+                            spacing: 16
 
                             Repeater {
                                 model: window.cronTemplateCategories[window.selectedCronTemplateCategory].tasks
                                 delegate: Item {
                                     id: cronIdeaCard
                                     property var task: modelData
-                                    width: cronIdeaCardsGrid.cardWidth
-                                    height: cronIdeaCardsGrid.cardHeight
+                                    width: 195
+                                    height: 100
 
+                                    // 影像版：设计稿 5581-37707 的合成卡片
+                                    CronTemplateCard {
+                                        anchors.fill: parent
+                                        visible: window.imagingEdition
+                                        width: 195
+                                        height: 100
+                                        task: cronIdeaCard.task
+                                        iconIndex: index + 1
+                                        darkCard: Theme.dark
+                                        onClicked: {
+                                            cronIdeaLibraryPopup.close()
+                                            window.openCronTemplate(cronIdeaCard.task)
+                                        }
+                                    }
+
+                                    // 其他产品线沿用整张图片卡
                                     DropShadow {
                                         anchors.fill: ideaCardImage
                                         source: ideaCardImage
@@ -16789,15 +16781,19 @@ ApplicationWindow {
                                         radius: 14
                                         samples: 29
                                         color: "#26000000"
-                                        visible: ideaCardMouse.containsMouse
+                                        visible: !window.imagingEdition && ideaCardMouse.containsMouse
                                     }
 
                                     Image {
                                         id: ideaCardImage
                                         anchors.fill: parent
-                                        source: "qrc:/images/cron/"
-                                                + window.cronTemplateCategories[window.selectedCronTemplateCategory].imageCategory
-                                                + "-" + (index + 1) + ".png"
+                                        visible: !window.imagingEdition
+                                        // 影像版走 CronTemplateCard，这里别再绑图片：
+                                        // visible=false 仍会加载 source，影像版 14 个任务只有 5 张图，会刷 Cannot open 警告
+                                        source: window.imagingEdition ? ""
+                                                : "qrc:/images/cron/"
+                                                  + window.cronTemplateCategories[window.selectedCronTemplateCategory].imageCategory
+                                                  + "-" + (index + 1) + ".png"
                                     }
 
                                     Rectangle {
@@ -16809,7 +16805,7 @@ ApplicationWindow {
                                         anchors.rightMargin: 16
                                         anchors.topMargin: 16
                                         color: ideaCardMouse.pressed ? Theme.accentPressed : Theme.accent
-                                        visible: ideaCardMouse.containsMouse
+                                        visible: !window.imagingEdition && ideaCardMouse.containsMouse
                                         z: 2
                                         Label {
                                             anchors.centerIn: parent
@@ -16822,6 +16818,7 @@ ApplicationWindow {
                                     MouseArea {
                                         id: ideaCardMouse
                                         anchors.fill: parent
+                                        enabled: !window.imagingEdition
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {

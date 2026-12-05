@@ -87,8 +87,12 @@ Rectangle {
             }
             
             // 动画光效层（水平移动）
+            // 不播放动画时必须隐藏：shineLayer 停在 x=-parent.width，渐变里 20% 白高光
+            // 正好落在左端 40% 处，而 clip 只按矩形裁、不按 radius 裁，
+            // 会在圆角胶囊外的方角里露出一块灰白块（更新弹窗「立即更新」左侧的方块）
             Rectangle {
                 id: shineLayer
+                visible: animateGradient
                 width: parent.width * 2
                 height: parent.height
                 x: animateGradient ? shineAnimation.xPosition : -parent.width
