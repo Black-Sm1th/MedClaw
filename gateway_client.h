@@ -339,6 +339,10 @@ public:
     /// 加载当前会话的历史消息（发送 messages.list RPC）
     Q_INVOKABLE void loadHistory();
 
+    /// 历史快照显示该会话的 run 已因网关重启中断：结束本地的「运行中」状态。
+    /// 没有活跃 run 时服务端不会再发 chat 终止事件，只能由历史驱动收尾。
+    Q_INVOKABLE void clearInterruptedRunState(const QString &sessionKey);
+
     /// 获取所有 Agent 列表（发送 agents.list RPC）
     Q_INVOKABLE void refreshAgents();
 

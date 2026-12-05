@@ -622,6 +622,10 @@ int main(int argc, char *argv[])
                              sessionKey = wsClient.currentTaskSessionKey().trimmed();
                          chatModel.mergeHistorySnapshot(
                              wsClient.restoreSessionArtifacts(sessionKey, messages));
+                         // 网关在工具执行期间被重启时，服务端会补一条合成中断结果；
+                         // 这类 run 已经不存在，本地「运行中」状态必须一起收尾。
+                         if (chatModel.hasGatewayInterruptedToolResult())
+                             wsClient.clearInterruptedRunState(sessionKey);
                      });
 
     // 新会话创建成功：聊天区保留本地已追加的首条用户消息。
@@ -637,6 +641,9 @@ int main(int argc, char *argv[])
                          wsClient.rememberInputFilesFromHistory(messages);
                          chatModel.loadHistory(
                              wsClient.restoreSessionArtifacts(sessionKey, messages));
+                         // 打开会话时也要收尾：网关重启打断的 run 不会再有终止事件。
+                         if (chatModel.hasGatewayInterruptedToolResult())
+                             wsClient.clearInterruptedRunState(sessionKey);
                          for (const QVariant &task : wsClient.taskSessionList()) {
                              const QVariantMap row = task.toMap();
                              if (row.value(QStringLiteral("session_id")).toString() == sessionKey

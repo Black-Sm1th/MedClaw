@@ -240,6 +240,36 @@ QHash<int, QByteArray> ChatModel::roleNames() const
 
 // ── 文本消息 ─────────────────────────────────────────────────────────
 
+namespace {
+
+/// 本轮对话中最近一条助手文本行（遇到 user 行即视为上一轮）。
+/// 网关会把同一条 assistant 消息的文本分两次送达（先流式增量、后补一条
+/// 完整快照），两次之间可能插进 toolCall 卡片；只比对紧邻一行会漏掉这种
+/// 重复，所以这里跨过工具卡片找本轮最后一条文本。
+int lastAssistantTextRowInTurn(const QVector<ChatMessage> &messages)
+{
+    for (int i = messages.size() - 1; i >= 0; --i) {
+        const ChatMessage &m = messages.at(i);
+        if (m.role == QLatin1String("user"))
+            return -1;
+        if (m.msgType == QLatin1String("text") && m.role == QLatin1String("assistant"))
+            return i;
+    }
+    return -1;
+}
+
+/// 已渲染过的同一段文本再次到达时（迟到快照 / 重复事件），不应再插入第二行。
+bool isDuplicateAssistantText(const QVector<ChatMessage> &messages, const QString &content)
+{
+    const QString incoming = content.trimmed();
+    if (incoming.isEmpty())
+        return false;
+    const int row = lastAssistantTextRowInTurn(messages);
+    return row >= 0 && messages.at(row).content.trimmed() == incoming;
+}
+
+} // namespace
+
 void ChatModel::addMessage(const QString &role, const QString &content)
 {
     // A stop can be followed by the gateway's final full snapshot. If that
@@ -249,6 +279,10 @@ void ChatModel::addMessage(const QString &role, const QString &content)
         const ChatMessage &last = m_messages.constLast();
         if (last.msgType == QLatin1String("text") && last.role == QLatin1String("assistant")
             && !last.isStreaming && last.content == content)
+            return;
+        // 工具卡片会把同一条消息的文本和工具调用拆开，迟到的完整文本快照
+        // 需要和本轮已渲染的文本比较，否则会出现两段一模一样的正文。
+        if (isDuplicateAssistantText(m_messages, content))
             return;
     }
 
@@ -500,6 +534,23 @@ bool ChatModel::hasToolCallId(const QString &toolCallId) const
     for (int i = m_messages.count() - 1; i >= 0; --i) {
         if (m_messages[i].msgType == QStringLiteral("toolCall")
             && m_messages[i].toolCallId == toolCallId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChatModel::hasGatewayInterruptedToolResult() const
+{
+    // 网关在工具执行期间被重启时，服务端会补一条合成的中断结果
+    // （session-interrupted-tool-repair.ts）。这类 run 已经不存在了，
+    // 任务状态必须跟着结束，否则侧边栏会一直转圈。
+    for (int i = m_messages.count() - 1; i >= 0; --i) {
+        const ChatMessage &msg = m_messages.at(i);
+        if (msg.msgType != QStringLiteral("toolCall") || !msg.hasToolResult)
+            continue;
+        if (msg.toolResultText.contains(QStringLiteral("[openclaw]"))
+            && msg.toolResultText.contains(QStringLiteral("没有拿到结果"))) {
             return true;
         }
     }
@@ -1182,6 +1233,11 @@ void ChatModel::appendStreamChunk(const QString &chunk)
         beginStreaming();
     if (m_messages.isEmpty() || m_messages.last().role != QLatin1String("assistant")
         || m_messages.last().msgType != QLatin1String("text")) {
+        // 上一条助手文本之后插了工具卡片（同一条 assistant 消息的 text + toolCall
+        // 被拆成两行）：迟到的完整文本快照会落进「新建一行」分支，导致正文重复。
+        // 本轮已渲染过同样内容就不再开新行。
+        if (isDuplicateAssistantText(m_messages, chunk))
+            return;
         const int idx = m_messages.count();
         beginInsertRows(QModelIndex(), idx, idx);
         ChatMessage msg;

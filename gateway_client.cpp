@@ -8283,6 +8283,27 @@ void GatewayClient::loadHistory()
                 m_session.buildLoadHistoryParams());
 }
 
+void GatewayClient::clearInterruptedRunState(const QString &sessionKey)
+{
+    const QString key = sessionKey.trimmed();
+    if (key.isEmpty())
+        return;
+    const QVariantMap task = taskSessionInfoByKey(key);
+    if (task.isEmpty())
+        return;
+    const bool markedRunning =
+        task.value(QStringLiteral("taskStatus")).toString() == QLatin1String("running");
+    if (!m_chatRunningSessionKeys.contains(key) && !markedRunning)
+        return;
+    // 网关在工具执行期间重启后不会再有 chat 终止事件；历史里那条合成中断结果
+    // 就是这次 run 的终点，本地状态必须跟着落地，否则会永远转圈并轮询。
+    m_chatRunningSessionKeys.remove(key);
+    markControllerTaskTerminal(key);
+    setTaskSessionFailed(key);
+    updateChatRunningForCurrentSession();
+    emit collaborationParticipantsChanged();
+}
+
 /**
  * @brief 刷新会话列表
  *

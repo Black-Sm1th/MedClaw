@@ -116,6 +116,9 @@ public:
     Q_INVOKABLE void appendToLastMessage(const QString &text);
     Q_INVOKABLE void clear();
     Q_INVOKABLE bool hasToolCallId(const QString &toolCallId) const;
+    /// 历史里出现「网关重启导致工具调用中断」的合成结果时为 true。
+    /// 这类会话服务端已经不会再跑，客户端不能继续显示「运行中」。
+    Q_INVOKABLE bool hasGatewayInterruptedToolResult() const;
     Q_INVOKABLE QVariantList messages() const;
     /// 待答问题（questionStatus 为空或 pending），按出现顺序返回。
     /// QML 侧的提问卡要盖在输入框上方，必须由 QML 渲染（WebView 在输入框之上）。
