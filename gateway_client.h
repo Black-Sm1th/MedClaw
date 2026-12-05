@@ -671,6 +671,8 @@ signals:
     void currentViewSessionChanged();                        ///< 当前查看会话切换
     void collaborationParticipantsChanged();                 ///< 协作参与者列表更新
     void sessionCreated();                                   ///< 新会话创建成功
+    void historyLoadStarted(const QString &sessionKey, bool sessionChanged);
+    void historyLoadFailed(const QString &sessionKey);
     void historyLoaded(const QVariantList &messages);        ///< 历史消息加载完成
     void conversationHistoryRefreshed(const QVariantList &messages); ///< 当前会话历史增量刷新
 
@@ -814,6 +816,8 @@ private:
      * @param shouldLoadHistory 为 false 时不请求 chat.history（首条消息 bootstrap 时避免空历史清空 UI）
      */
     void applyAgentSwitch(const QString &agentId, bool shouldLoadHistory);
+    void beginViewHistoryLoad(const QString &sessionKey, bool sessionChanged);
+    QString requestChatHistory(const QString &sessionKey, int limit);
 
     /// agent 回复结束后，刷新侧栏标题 + 会话列表（异步延迟，等 transcript 落盘）
     void schedulePostStreamSidebarRefresh();
@@ -982,7 +986,7 @@ private:
     void startCronTaskHistoryMerge(const QString &taskSessionKey,
                                    const QVariantList &runs);
     bool completeCronTaskHistoryPart(const QString &requestId,
-                                     const QVariantList &history);
+                                     const QVariantList &history, bool success = true);
     void rememberCronToolCall(const QString &toolName,
                               const QString &toolArgs,
                               const QString &toolCallId);
@@ -1183,6 +1187,8 @@ private:
     QTimer m_visibleHistoryRefreshTimer;
     QMap<QString, QString> m_visibleHistoryRefreshReqSessions; ///< requestId -> view sessionKey
     QMap<QString, QString> m_chatHistoryReqSessions; ///< chat.history requestId -> sessionKey
+    QString m_viewHistorySessionKey;
+    QString m_viewHistoryRequestId;
 
     // ── 模型管理 ──
     QVariantList m_modelList;        ///< 可用模型列表缓存（models.list 响应）

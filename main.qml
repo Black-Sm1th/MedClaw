@@ -4249,13 +4249,10 @@ ApplicationWindow {
                 /// 再有任何响应，之前的表现就是一直转圈（用户报「永远显示」）。
                 readonly property bool taskRunningNow: !!wsClient.chatRunning
                                                        || !!wsClient.controllerRunning
-                /// 历史加载失败/被丢弃时 sessionHistoryLoading 会一直为 true，
-                /// 所以「打开会话 → 等历史」这段最多等 12 秒，之后不再转圈。
-                property bool emptyChatWaitExpired: false
-                readonly property bool emptyChatWaiting: hasActiveTask && !hasMessages
-                                                         && (taskRunningNow
-                                                             || (sessionHistoryLoading
-                                                                 && !emptyChatWaitExpired))
+                readonly property bool emptyChatWaiting: hasActiveTask
+                                                         && (sessionHistoryLoading
+                                                             || (!hasMessages && taskRunningNow
+                                                                 && !sessionHistoryError))
                 property bool isNewTaskWelcome: window.leftSelectedIndex === 0
                                                 && !hasActiveTask && !hasMessages
                 property var selectedCollaborationAgentIds: []
@@ -4331,6 +4328,7 @@ ApplicationWindow {
                 property bool officeMoreMenuVisible: false
                 property string officeDownloadSourcePath: ""
                 property bool sessionHistoryLoading: false
+                property bool sessionHistoryError: false
                 property string sidebarStateSessionKey: ""
                 property var sidebarVisibilityBySession: ({})
                 property bool officeSaveRequested: false
@@ -4803,10 +4801,23 @@ ApplicationWindow {
                                   || wsClient.currentTaskSessionKey || "")
                 }
 
+                function retrySessionHistory() {
+                    var viewKey = currentSidebarSessionKey()
+                    var taskKey = String(wsClient.currentTaskSessionKey || "")
+                    if (!viewKey || wsClient.connectionState !== 3)
+                        return
+                    if (viewKey !== taskKey)
+                        wsClient.switchCollaborationViewSession(viewKey)
+                    else
+                        wsClient.switchTaskSession(viewKey)
+                }
+
                 function beginSidebarSessionSwitch() {
                     var nextKey = currentSidebarSessionKey()
                     if (nextKey === sidebarStateSessionKey)
                         return
+                    sessionHistoryLoading = false
+                    sessionHistoryError = false
                     // 并排视图期间，中栏（输入文件树 + 阅片台）和里面打开的文件
                     // 属于「窗口工作区」，不跟会话走：换会话只换会话数据（产物、
                     // 输入文件列表），标签、当前影像、面板宽度全部保留，否则
@@ -4817,7 +4828,6 @@ ApplicationWindow {
                                 officeTabs.setProperty(t, "sessionKey", nextKey)
                         }
                         sidebarStateSessionKey = nextKey
-                        sessionHistoryLoading = nextKey.length > 0
                         sessionInputFiles = []
                         sessionArtifacts = []
                         artifactHighlights = ({})
@@ -4837,7 +4847,6 @@ ApplicationWindow {
                     }
                     sidebarVisibilityBySession = states
                     sidebarStateSessionKey = nextKey
-                    sessionHistoryLoading = nextKey.length > 0
                     sessionInputFiles = []
                     sessionArtifacts = []
                     artifactHighlights = ({})
@@ -6582,7 +6591,8 @@ ApplicationWindow {
                 }
 
                 function doSendMessage(requestedText, files) {
-                    if (newTaskRec.expertInstallActive)
+                    if (newTaskRec.expertInstallActive || sessionHistoryLoading
+                            || sessionHistoryError)
                         return
                     var msg = (requestedText === undefined
                                ? textInputArea.text : String(requestedText)).trim()
@@ -6782,7 +6792,31 @@ ApplicationWindow {
                         newTaskRec.beginChatSelectionSession(wsClient.currentTaskSessionKey || "")
                         newTaskRec.beginSidebarSessionSwitch()
                     }
+                    function onHistoryLoadStarted(sessionKey, sessionChanged) {
+                        if (String(sessionKey || "") !== newTaskRec.currentSidebarSessionKey())
+                            return
+                        newTaskRec.sessionHistoryError = false
+                        newTaskRec.sessionHistoryLoading = true
+                        if (sessionChanged)
+                            chatModel.clear()
+                    }
+                    function onHistoryLoadFailed(sessionKey) {
+                        if (String(sessionKey || "") !== newTaskRec.currentSidebarSessionKey()
+                                || !newTaskRec.sessionHistoryLoading)
+                            return
+                        newTaskRec.sessionHistoryLoading = false
+                        newTaskRec.sessionHistoryError = true
+                    }
+                    function onConnectionStateChanged() {
+                        if (wsClient.connectionState !== 3 && newTaskRec.sessionHistoryLoading) {
+                            newTaskRec.sessionHistoryLoading = false
+                            newTaskRec.sessionHistoryError = true
+                        } else if (wsClient.connectionState === 3 && newTaskRec.sessionHistoryError) {
+                            newTaskRec.retrySessionHistory()
+                        }
+                    }
                     function onHistoryLoaded(messages) {
+                        newTaskRec.sessionHistoryError = false
                         newTaskRec.restoreChatSelectionState(messages)
                         newTaskRec.finishSidebarSessionLoad()
                         newTaskRec.refreshPendingQuestions()
@@ -6823,7 +6857,8 @@ ApplicationWindow {
                 }
                 ChatWebView {
                     id: chatWebView
-                    visible: newTaskRec.hasMessages
+                    visible: newTaskRec.hasMessages && !newTaskRec.sessionHistoryLoading
+                             && !newTaskRec.sessionHistoryError
                     anchors.top: splitMiddleRestoreButton.visible ? splitMiddleRestoreButton.bottom : parent.top
                     anchors.topMargin: splitMiddleRestoreButton.visible ? 8 : 16
                     anchors.bottom: chatInputContainer.top
@@ -9009,28 +9044,11 @@ ApplicationWindow {
                     }
                 }
 
-                // 「等待模型响应」的时间上限：历史请求可能永远不回来
-                // （切会话时响应被丢掉），不能让 loader 一直转。
-                Timer {
-                    id: emptyChatWaitGuard
-                    interval: 12000
-                    repeat: false
-                    onTriggered: newTaskRec.emptyChatWaitExpired = true
-                }
-
                 Item {
                     id: emptyChatState
                     // 只有确实在等（任务在跑，或刚打开会话在拉历史）时才显示 loading；
                     // 打开一个没有消息的旧任务不应一直转圈。
                     visible: newTaskRec.emptyChatWaiting
-                    onVisibleChanged: {
-                        if (visible) {
-                            newTaskRec.emptyChatWaitExpired = false
-                            emptyChatWaitGuard.restart()
-                        } else {
-                            emptyChatWaitGuard.stop()
-                        }
-                    }
                     anchors.top: parent.top
                     anchors.topMargin: 16
                     anchors.bottom: chatInputContainer.top
@@ -9065,7 +9083,8 @@ ApplicationWindow {
                         Label {
                             width: parent.width
                             horizontalAlignment: Text.AlignHCenter
-                            text: qsTr("等待模型响应")
+                            text: newTaskRec.sessionHistoryLoading
+                                  ? qsTr("正在加载聊天记录") : qsTr("等待模型响应")
                             font.pixelSize: 20
                             font.weight: Font.Bold
                             color: Theme.textPrimary
@@ -9073,6 +9092,7 @@ ApplicationWindow {
 
                         Label {
                             width: parent.width
+                            visible: !newTaskRec.sessionHistoryLoading
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
                             text: qsTr("模型正在明确输出格式，减少无效展开和二次改写")
@@ -9082,11 +9102,10 @@ ApplicationWindow {
                     }
                 }
 
-                // 有任务、没有任何消息、也不在等：给一句静态说明，别转圈
                 Label {
                     id: emptyChatHint
-                    visible: newTaskRec.hasActiveTask && !newTaskRec.hasMessages
-                             && !newTaskRec.emptyChatWaiting
+                    visible: newTaskRec.hasActiveTask && !newTaskRec.emptyChatWaiting
+                             && (newTaskRec.sessionHistoryError || !newTaskRec.hasMessages)
                     anchors.top: parent.top
                     anchors.topMargin: 16
                     anchors.bottom: chatInputContainer.top
@@ -9097,9 +9116,19 @@ ApplicationWindow {
                                       ? artifactSidebar.left : parent.right)
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
-                    text: qsTr("暂无聊天记录")
+                    text: newTaskRec.sessionHistoryError
+                          ? (wsClient.connectionState === 3
+                             ? qsTr("聊天记录加载失败，点击重试")
+                             : qsTr("连接已断开，正在等待重新连接"))
+                          : qsTr("暂无聊天记录")
                     font.pixelSize: 14
                     color: Theme.textTertiary
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: newTaskRec.sessionHistoryError && wsClient.connectionState === 3
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: newTaskRec.retrySessionHistory()
+                    }
                 }
 
                 // ListView {
@@ -9723,7 +9752,11 @@ ApplicationWindow {
                             backgroundColor: "transparent"
                             borderWidth: 0
                             placeholderText: wsClient.connectionState === 3
-                                             ? (newTaskRec.viewingControllerSession
+                                             ? (newTaskRec.sessionHistoryLoading
+                                                ? qsTr("正在加载聊天记录，请稍候...")
+                                                : newTaskRec.sessionHistoryError
+                                                  ? qsTr("请先重试加载聊天记录")
+                                                : newTaskRec.viewingControllerSession
                                                 ? (window.imagingEdition
                                                    ? "分配一个任务或提问任何问题，支持拖入文件到此处"
                                                    : "分配一个任务或提问任何问题")
@@ -9735,6 +9768,8 @@ ApplicationWindow {
                                       || !newTaskRec.viewingControllerSession
                                       || wsClient.chatRunning
                                       || newTaskRec.expertInstallActive
+                                      || newTaskRec.sessionHistoryLoading
+                                      || newTaskRec.sessionHistoryError
                             onSubmitRequested: function(message, files) {
                                 newTaskRec.doSendMessage(message, files)
                             }
@@ -11785,7 +11820,9 @@ ApplicationWindow {
                                         enabled: newTaskRec.viewingControllerSession
                                                   && !newTaskRec.expertInstallActive
                                                   && (wsClient.chatRunning
-                                                      || textInputArea.text !== "")
+                                                      || (!newTaskRec.sessionHistoryLoading
+                                                          && !newTaskRec.sessionHistoryError
+                                                          && textInputArea.text !== ""))
                                         backgroundColor: Theme.accent
                                         iconSource: wsClient.chatRunning ? "qrc:/images/pause.svg" : "qrc:/images/send.png"
                                         onClicked: wsClient.chatRunning
