@@ -1736,6 +1736,7 @@ QVariantList GatewayClient::docxTemplates() const { return m_docxTemplates; }
 bool GatewayClient::docxTemplatesLoading() const { return m_docxTemplatesLoading; }
 
 bool GatewayClient::toolInstallBusy() const { return m_toolInstallBusy; }
+bool GatewayClient::toolPolicyBusy() const { return !m_pendingToolPolicyIds.isEmpty(); }
 int GatewayClient::toolInstallProgress() const { return m_toolInstallProgress; }
 QString GatewayClient::toolInstallMessage() const { return m_toolInstallMessage; }
 QString GatewayClient::toolInstallingId() const { return m_toolInstallingId; }
@@ -6349,10 +6350,8 @@ void GatewayClient::onDisconnected()
     m_pendingCreatedSessionMessages.clear();
     m_pendingSessionOutputPatches.clear();
     m_patchedChildOutputDirKeys.clear();
-    if (m_toolInstallBusy) {
-        m_pendingToolInstallConfigGetReqId.clear();
-        m_pendingToolInstallMutationReqId.clear();
-    }
+    m_pendingToolPolicyConfigGetReqId.clear();
+    m_pendingToolPolicyMutationReqId.clear();
     m_pendingFirstChatSessionCreateReqId.clear();
     m_pendingAgentCreateForChat = false;
     m_pendingFirstChatMessage.clear();
@@ -6387,6 +6386,12 @@ void GatewayClient::onDisconnected()
     }
 
     setState(Disconnected);
+    if (m_userRequestedDisconnect && toolPolicyBusy()) {
+        if (m_toolInstallBusy)
+            m_pendingToolPolicyAgentId.clear();
+        else
+            finishToolPolicy();
+    }
 
     if (m_skipAutoReconnectOnNextDisconnect) {
         m_skipAutoReconnectOnNextDisconnect = false;
@@ -7172,10 +7177,19 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
                 emit skillInstallBusyChanged();
             }
         }
-        if ((id == m_pendingToolInstallConfigGetReqId
-             || id == m_pendingToolInstallMutationReqId)
-            && !looksLikeConfigHashStaleError(errMsg)) {
-            finishToolInstall(errMsg);
+        if (id == m_pendingToolPolicyMutationReqId) {
+            m_pendingToolPolicyMutationReqId.clear();
+            if (!m_toolPolicyRetried && looksLikeConfigHashStaleError(errMsg)) {
+                m_toolPolicyRetried = true;
+                refreshPendingToolPolicy();
+            } else {
+                finishToolPolicy(errMsg);
+            }
+            return;
+        }
+        if (id == m_pendingToolPolicyConfigGetReqId) {
+            finishToolPolicy(errMsg);
+            return;
         }
 
         if (id == m_pendingKnowledgeBaseConfigMutationReqId) {
@@ -7319,11 +7333,8 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         refreshToolsCatalog(QString());
         refreshDocxTemplates();
         refreshSkillMarketFolders();
-        if (m_toolInstallBusy && m_toolInstallScriptFinished
-            && m_pendingToolInstallConfigGetReqId.isEmpty()) {
-            m_pendingToolInstallConfigGetReqId =
-                sendRequest(QStringLiteral("config.get"), QJsonObject());
-        }
+        if (toolPolicyBusy() && !m_toolInstallBusy)
+            refreshPendingToolPolicy();
         return;
     }
 
@@ -7860,9 +7871,14 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
                           << "hasHash=" << !payload.value(QStringLiteral("hash")).toString().trimmed().isEmpty();
         applyMcpListFromConfigGetPayload(payload);
         emit mcpListChanged();
-        if (id == m_pendingToolInstallConfigGetReqId) {
-            m_pendingToolInstallConfigGetReqId.clear();
-            applyPendingInstalledToolPolicy();
+        if (id == m_pendingToolPolicyConfigGetReqId) {
+            m_pendingToolPolicyConfigGetReqId.clear();
+            if (payload.value(QStringLiteral("hash")).toString().trimmed().isEmpty())
+                finishToolPolicy(QStringLiteral("无法读取最新工具配置"));
+            else if (m_toolPolicySaved)
+                finishToolPolicy();
+            else
+                applyPendingToolPolicy();
         }
         refreshAgents();
         return;
@@ -7870,6 +7886,12 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
 
     // config.set → 全量写入成功；KB dataDir 仍需等待 Gateway 重启并重连确认
     if (method == QLatin1String("config.set")) {
+        if (id == m_pendingToolPolicyMutationReqId) {
+            m_pendingToolPolicyMutationReqId.clear();
+            m_toolPolicySaved = true;
+            refreshPendingToolPolicy();
+            return;
+        }
         m_configHashRetryInFlight = false;
         m_configHashRetryAfterGet = false;
         qDebug() << "[Gateway] config.set ok, follow-up config.get";
@@ -7893,9 +7915,6 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         }
         if (wasCollabAllowConfigSet)
             sendPendingCollaborationChatNow();
-        if (id == m_pendingToolInstallMutationReqId)
-            finishToolInstall();
-
         refreshMcpList();
         return;
     }
@@ -7905,8 +7924,6 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         m_configHashRetryInFlight = false;
         m_configHashRetryAfterGet = false;
         qDebug() << "[Gateway] config.patch ok, follow-up config.get";
-        if (id == m_pendingToolInstallMutationReqId)
-            finishToolInstall();
         refreshMcpList();
         return;
     }
@@ -8302,8 +8319,6 @@ void GatewayClient::maybeRetryStashedConfigMutationAfterGet()
         m_knowledgeBaseConfigMutationAwaitingRetry = false;
         m_pendingKnowledgeBaseConfigMutationReqId = reqId;
     }
-    if (m_toolInstallBusy && !m_pendingToolInstallMutationReqId.isEmpty())
-        m_pendingToolInstallMutationReqId = reqId;
     if (m_stashedConfigMutationMethod == QLatin1String("config.set")
         && !m_pendingCollabControllerSessionKey.trimmed().isEmpty())
         m_collabAllowConfigSetReqIds.insert(reqId);
@@ -8591,7 +8606,7 @@ void GatewayClient::summonAgent(const QString &agentId)
         emit errorOccurred(QStringLiteral("agentId 不能为空"));
         return;
     }
-    if (m_agentInstallBusy || m_toolInstallBusy) {
+    if (m_agentInstallBusy || toolPolicyBusy()) {
         emit errorOccurred(QStringLiteral("另一个安装任务正在进行，请稍候"));
         return;
     }
@@ -10423,16 +10438,6 @@ void GatewayClient::refreshToolsCatalog(const QString &agentId)
     sendRequest(QStringLiteral("tools.catalog"), params);
 }
 
-bool GatewayClient::pluginNeedsProvisioning(const QString &pluginId,
-                                            const QString &backendRoot) const
-{
-    QFile catalog(QDir(backendRoot).filePath(QStringLiteral("python-skills.json")));
-    if (!catalog.open(QIODevice::ReadOnly))
-        return false;
-    const QJsonDocument doc = QJsonDocument::fromJson(catalog.readAll());
-    return doc.isObject() && doc.object().contains(pluginId.trimmed());
-}
-
 void GatewayClient::consumeToolInstallOutput(const QByteArray &bytes, bool flush)
 {
     m_toolInstallStdoutBuffer.append(bytes);
@@ -10480,192 +10485,208 @@ void GatewayClient::consumeToolInstallOutput(const QByteArray &bytes, bool flush
     }
 }
 
-void GatewayClient::finishToolInstall(const QString &errorMessage)
+void GatewayClient::finishToolPolicy(const QString &errorMessage)
 {
-    const QString resultMessage = errorMessage.trimmed();
-    if (resultMessage.isEmpty()) {
-        m_toolInstallProgress = 100;
-        m_toolInstallMessage = QStringLiteral("安装完成");
-    } else {
-        m_toolInstallMessage = resultMessage;
-    }
+    m_pendingToolPolicyAgentId.clear();
+    m_pendingToolPolicyIds.clear();
+    m_pendingToolPolicyConfigGetReqId.clear();
+    m_pendingToolPolicyMutationReqId.clear();
+    m_pendingToolPlugins.clear();
+    m_toolPolicyRetried = false;
+    m_toolPolicySaved = false;
+    emit toolPolicyBusyChanged();
 
-    m_toolInstallBusy = false;
-    m_toolInstallingId.clear();
-    m_pendingToolInstallAgentId.clear();
-    m_pendingToolInstallConfigGetReqId.clear();
-    m_pendingToolInstallMutationReqId.clear();
-    m_toolInstallStdoutBuffer.clear();
-    m_toolInstallScriptFinished = false;
-    emit toolInstallStateChanged();
-    emit toolListChanged();
-    if (!resultMessage.isEmpty())
-        emit errorOccurred(resultMessage);
+    if (!errorMessage.isEmpty())
+        emit errorOccurred(errorMessage);
 }
 
-void GatewayClient::applyPendingInstalledToolPolicy()
+void GatewayClient::refreshPendingToolPolicy()
 {
-    if (!m_toolInstallBusy || m_pendingToolInstallAgentId.isEmpty()
-        || m_toolInstallingId.isEmpty())
-        return;
-    const QJsonObject fullConfig = m_tools.buildFullConfigWithToolToggle(
-        m_lastConfigSnapshot, m_pendingToolInstallAgentId, m_toolInstallingId, true);
+    if (m_state == Connected)
+        m_pendingToolPolicyConfigGetReqId = sendRequest(QStringLiteral("config.get"), {});
+}
+
+void GatewayClient::applyPendingToolPolicy()
+{
+    const QJsonObject fullConfig = m_tools.buildFullConfigWithToolToggles(
+        m_lastConfigSnapshot, m_pendingToolPolicyAgentId, m_pendingToolPolicyIds,
+        m_pendingToolPolicyEnabled);
     if (fullConfig.isEmpty()) {
-        finishToolInstall(QStringLiteral("安装完成，但无法更新工具配置"));
+        finishToolPolicy(QStringLiteral("未找到指定 Agent，无法更新工具状态"));
         return;
     }
-    QJsonObject reqParams;
-    reqParams[QStringLiteral("raw")] =
-        QString::fromUtf8(QJsonDocument(fullConfig).toJson(QJsonDocument::Compact));
-    if (!m_configSnapshotHash.isEmpty())
-        reqParams[QStringLiteral("baseHash")] = m_configSnapshotHash;
-    m_pendingToolInstallMutationReqId =
-        sendConfigMutation(QStringLiteral("config.set"), reqParams);
-    m_tools.setLocalToolEnabled(m_toolInstallingId, true);
-    emit toolListChanged();
+    if (fullConfig == m_lastConfigSnapshot) {
+        finishToolPolicy();
+        return;
+    }
+
+    m_pendingToolPolicyMutationReqId = sendRequest(QStringLiteral("config.set"), {
+        {QStringLiteral("raw"),
+         QString::fromUtf8(QJsonDocument(fullConfig).toJson(QJsonDocument::Compact))},
+        {QStringLiteral("baseHash"), m_configSnapshotHash},
+    });
+}
+
+void GatewayClient::startNextToolPlugin(QProcess *process, const QString &scriptPath,
+                                        const QString &stateDir)
+{
+    const ToolPluginInstall plugin = m_pendingToolPlugins.takeFirst();
+    m_toolInstallingId = plugin.toolId;
+    m_toolInstallProgress = 0;
+    m_toolInstallMessage = QStringLiteral("正在准备安装工具...");
+    m_toolInstallStdoutBuffer.clear();
+    emit toolInstallStateChanged();
+    process->setArguments({scriptPath, plugin.pluginId, QStringLiteral("--state-dir"), stateDir});
+    process->start();
 }
 
 void GatewayClient::setAgentToolEnabled(const QString &agentId, const QString &toolId,
                                         bool enabled, const QString &pluginId)
 {
+    setAgentToolsEnabled(agentId, {QVariantMap{
+        {QStringLiteral("toolId"), toolId},
+        {QStringLiteral("pluginId"), pluginId},
+    }}, enabled);
+}
+
+void GatewayClient::setAgentToolsEnabled(const QString &agentId, const QVariantList &tools,
+                                         bool enabled)
+{
     if (m_state != Connected) {
-        emit errorOccurred(QStringLiteral("\u5c1a\u672a\u8fde\u63a5\u5230\u670d\u52a1\u5668"));
+        emit errorOccurred(QStringLiteral("尚未连接到服务器"));
+        return;
+    }
+    if (m_agentInstallBusy || toolPolicyBusy()) {
+        emit errorOccurred(QStringLiteral("工具或专家正在更新，请稍候"));
         return;
     }
     const QString aid = agentId.trimmed();
-    const QString tid = toolId.trimmed();
-    if (aid.isEmpty() || tid.isEmpty()) {
-        emit errorOccurred(QStringLiteral("agentId / toolId \u4e0d\u80fd\u4e3a\u7a7a"));
+    if (aid.isEmpty())
         return;
+
+    QStringList toolIds;
+    QMap<QString, QString> pluginTools;
+    for (const QVariant &entry : tools) {
+        const QVariantMap tool = entry.toMap();
+        const QString toolId = tool.value(QStringLiteral("toolId")).toString().trimmed();
+        if (toolId.isEmpty() || toolIds.contains(toolId))
+            continue;
+        toolIds.append(toolId);
+        const QString pluginId = tool.value(QStringLiteral("pluginId")).toString().trimmed();
+        if (enabled && !pluginId.isEmpty() && !pluginTools.contains(pluginId))
+            pluginTools.insert(pluginId, toolId);
     }
-    if (m_agentInstallBusy) {
-        emit errorOccurred(QStringLiteral("专家正在召唤中，请稍候"));
+    if (toolIds.isEmpty())
         return;
-    }
-    if (m_lastConfigSnapshot.isEmpty()) {
-        emit errorOccurred(QStringLiteral(
-            "\u914d\u7f6e\u5feb\u7167\u672a\u52a0\u8f7d\uff0c\u8bf7\u5148\u5237\u65b0\u8fde\u63a5\u6216 MCP \u5217\u8868"));
-        return;
+
+    QString backendRoot;
+    QList<ToolPluginInstall> plugins;
+    if (!pluginTools.isEmpty()) {
+        backendRoot = resolvedBackendRoot();
+        QFile catalog(QDir(backendRoot).filePath(QStringLiteral("python-skills.json")));
+        if (!catalog.open(QIODevice::ReadOnly)) {
+            emit errorOccurred(QStringLiteral("无法读取后端工具清单：%1")
+                .arg(QDir::toNativeSeparators(catalog.fileName())));
+            return;
+        }
+        const QJsonObject pythonPlugins = QJsonDocument::fromJson(catalog.readAll()).object();
+        for (auto it = pluginTools.cbegin(); it != pluginTools.cend(); ++it) {
+            if (pythonPlugins.contains(it.key()))
+                plugins.append({it.key(), it.value()});
+        }
     }
 
-    if (enabled && !pluginId.trimmed().isEmpty()) {
+    QString scriptPath;
+    QString nodePath;
+    if (!plugins.isEmpty()) {
+        scriptPath = QDir(backendRoot).filePath(QStringLiteral("scripts/medclaw-skill-install.mjs"));
+        if (!QFileInfo::exists(scriptPath)) {
+            emit errorOccurred(QStringLiteral("未找到工具安装脚本：%1")
+                .arg(QDir::toNativeSeparators(scriptPath)));
+            return;
+        }
         const QDir installRoot = applicationInstallRoot();
-        const QString backendRoot = resolvedBackendRoot();
-        const QString scriptPath = QDir(backendRoot).filePath(
-            QStringLiteral("scripts/medclaw-skill-install.mjs"));
-        const QString catalogPath = QDir(backendRoot).filePath(
-            QStringLiteral("python-skills.json"));
-        if (!QFileInfo::exists(catalogPath)) {
-            emit errorOccurred(QStringLiteral("后端工具清单不存在：%1")
-                .arg(QDir::toNativeSeparators(catalogPath)));
-            return;
+        const QStringList nodeCandidates = {
+            QDir(backendRoot).filePath(QStringLiteral("runtime/node/node.exe")),
+            installRoot.absoluteFilePath(QStringLiteral("runtime/node/node.exe")),
+            QDir(backendRoot).filePath(QStringLiteral("runtime/node/bin/node")),
+            installRoot.absoluteFilePath(QStringLiteral("runtime/node/bin/node")),
+        };
+        for (const QString &candidate : nodeCandidates) {
+            if (QFileInfo::exists(candidate)) {
+                nodePath = candidate;
+                break;
+            }
         }
-        if (pluginNeedsProvisioning(pluginId, backendRoot)) {
-            if (m_toolInstallBusy) {
-                emit errorOccurred(QStringLiteral("另一个工具正在安装，请稍候"));
-                return;
-            }
-            const QStringList nodeCandidates = {
-                QDir(backendRoot).filePath(QStringLiteral("runtime/node/node.exe")),
-                installRoot.absoluteFilePath(QStringLiteral("runtime/node/node.exe")),
-                QDir(backendRoot).filePath(QStringLiteral("runtime/node/bin/node")),
-                installRoot.absoluteFilePath(QStringLiteral("runtime/node/bin/node"))
-            };
-            QString nodePath;
-            for (const QString &candidate : nodeCandidates) {
-                if (QFileInfo::exists(candidate)) {
-                    nodePath = candidate;
-                    break;
-                }
-            }
-            if (!QFileInfo::exists(scriptPath)) {
-                emit errorOccurred(QStringLiteral("未找到工具安装脚本：%1")
-                    .arg(QDir::toNativeSeparators(scriptPath)));
-                return;
-            }
-            if (nodePath.isEmpty()) {
-                emit errorOccurred(QStringLiteral("未找到工具安装所需的内置 Node 运行时，后端目录：%1")
-                    .arg(QDir::toNativeSeparators(backendRoot)));
-                return;
-            }
-
-            QString stateDir = defaultOpenClawStateDir();
-            if (stateDir.isEmpty())
-                stateDir = QDir(QDir::homePath()).filePath(QStringLiteral(".openclaw"));
-            else if (stateDir.startsWith(QLatin1Char('~')))
-                stateDir = expandTildePath(stateDir);
-
-            m_toolInstallBusy = true;
-            m_toolInstallProgress = 0;
-            m_toolInstallMessage = QStringLiteral("正在准备安装工具...");
-            m_toolInstallingId = tid;
-            m_pendingToolInstallAgentId = aid;
-            m_toolInstallStdoutBuffer.clear();
-            m_toolInstallScriptFinished = false;
-            emit toolInstallStateChanged();
-
-            auto *proc = new QProcess(this);
-            configureBackgroundProcess(proc);
-            proc->setWorkingDirectory(backendRoot);
-            connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
-                consumeToolInstallOutput(proc->readAllStandardOutput());
-            });
-            connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                    this, [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
-                consumeToolInstallOutput(proc->readAllStandardOutput(), true);
-                const QString stderrText =
-                    QString::fromUtf8(proc->readAllStandardError()).trimmed();
-                proc->deleteLater();
-                if (exitStatus != QProcess::NormalExit || exitCode != 0) {
-                    const QString detail = m_toolInstallMessage.trimmed().isEmpty()
-                        ? stderrText : m_toolInstallMessage;
-                    finishToolInstall(detail.isEmpty()
-                        ? QStringLiteral("工具安装失败") : detail);
-                    return;
-                }
-                m_toolInstallProgress = 100;
-                if (m_toolInstallMessage.trimmed().isEmpty())
-                    m_toolInstallMessage = QStringLiteral("安装完成，正在更新配置...");
-                m_toolInstallScriptFinished = true;
-                emit toolInstallStateChanged();
-                if (m_state == Connected) {
-                    m_pendingToolInstallConfigGetReqId =
-                        sendRequest(QStringLiteral("config.get"), QJsonObject());
-                } else {
-                    m_toolInstallMessage = QStringLiteral("安装完成，等待服务重新连接...");
-                    emit toolInstallStateChanged();
-                }
-            });
-            proc->start(nodePath, QStringList()
-                << scriptPath << pluginId.trimmed()
-                << QStringLiteral("--state-dir") << stateDir);
-            if (!proc->waitForStarted(5000)) {
-                const QString error = proc->errorString();
-                proc->deleteLater();
-                finishToolInstall(QStringLiteral("无法启动工具安装脚本：%1").arg(error));
-            }
+        if (nodePath.isEmpty()) {
+            emit errorOccurred(QStringLiteral("未找到工具安装所需的内置 Node 运行时，后端目录：%1")
+                .arg(QDir::toNativeSeparators(backendRoot)));
             return;
         }
     }
 
-    const QJsonObject fullConfig =
-        m_tools.buildFullConfigWithToolToggle(m_lastConfigSnapshot, aid, tid, enabled);
-    if (fullConfig.isEmpty()) {
-        emit errorOccurred(QStringLiteral(
-            "\u672a\u627e\u5230\u6307\u5b9a agent\uff0c\u65e0\u6cd5\u66f4\u65b0\u5de5\u5177\u72b6\u6001"));
+    m_pendingToolPolicyAgentId = aid;
+    m_pendingToolPolicyIds = toolIds;
+    m_pendingToolPolicyEnabled = enabled;
+    emit toolPolicyBusyChanged();
+    if (plugins.isEmpty()) {
+        refreshPendingToolPolicy();
         return;
     }
 
-    QJsonObject reqParams;
-    reqParams[QStringLiteral("raw")] =
-        QString::fromUtf8(QJsonDocument(fullConfig).toJson(QJsonDocument::Compact));
-    if (!m_configSnapshotHash.isEmpty())
-        reqParams[QStringLiteral("baseHash")] = m_configSnapshotHash;
+    m_pendingToolPlugins = plugins;
+    m_toolInstallBusy = true;
+    QString stateDir = defaultOpenClawStateDir();
+    if (stateDir.isEmpty())
+        stateDir = QDir::home().filePath(QStringLiteral(".openclaw"));
+    else if (stateDir.startsWith(QLatin1Char('~')))
+        stateDir = expandTildePath(stateDir);
 
-    sendConfigMutation(QStringLiteral("config.set"), reqParams);
+    auto *process = new QProcess(this);
+    configureBackgroundProcess(process);
+    process->setWorkingDirectory(backendRoot);
+    process->setProgram(nodePath);
+    const auto stopInstalling = [this, process]() {
+        process->deleteLater();
+        m_toolInstallBusy = false;
+        m_toolInstallingId.clear();
+        emit toolInstallStateChanged();
+    };
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, process]() {
+        consumeToolInstallOutput(process->readAllStandardOutput());
+    });
+    connect(process, &QProcess::errorOccurred, this,
+            [this, process, stopInstalling](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        const QString message = QStringLiteral("无法启动工具安装脚本：%1").arg(process->errorString());
+        stopInstalling();
+        finishToolPolicy(message);
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, scriptPath, stateDir, stopInstalling](
+                int exitCode, QProcess::ExitStatus exitStatus) {
+        consumeToolInstallOutput(process->readAllStandardOutput(), true);
+        const QString stderrText = QString::fromUtf8(process->readAllStandardError()).trimmed();
+        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+            const QString detail = stderrText.isEmpty() ? m_toolInstallMessage : stderrText;
+            const QString message = QStringLiteral("工具安装失败（%1）：%2").arg(m_toolInstallingId, detail);
+            stopInstalling();
+            finishToolPolicy(message);
+            return;
+        }
+        if (!m_pendingToolPolicyAgentId.isEmpty() && !m_pendingToolPlugins.isEmpty()) {
+            startNextToolPlugin(process, scriptPath, stateDir);
+            return;
+        }
 
-    m_tools.setLocalToolEnabled(tid, enabled);
-    emit toolListChanged();
+        stopInstalling();
+        if (m_pendingToolPolicyAgentId.isEmpty())
+            finishToolPolicy();
+        else
+            refreshPendingToolPolicy();
+    });
+    startNextToolPlugin(process, scriptPath, stateDir);
 }
 
 void GatewayClient::batchSetAgentToolsEnabled(const QString &agentId,
