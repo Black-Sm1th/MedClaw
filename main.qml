@@ -5340,7 +5340,7 @@ ApplicationWindow {
                     return /^(docx|dotx|xls|xlsx|xlsm|ods|csv|tsv|pptx|pptm|md|markdown|txt|html|htm)$/.test(ext)
                 }
 
-                function openOfficeFile(file) {
+                function openOfficeFile(file, originTab) {
                     var path = String((file && file.path) || "")
                     if (!path)
                         return
@@ -5388,11 +5388,15 @@ ApplicationWindow {
                             "extension": String(file.extension || fileExtension(path)),
                             "kind": "office",
                             "sessionKey": currentSidebarSessionKey(),
-                            "viewerFamily": "office"
+                            "viewerFamily": "office",
+                            "origin": originTab === "artifacts" ? "artifacts" : "files"
                         })
                         tabIndex = officeTabs.count - 1
                     }
-                    activateOfficeTab(tabIndex)
+                    // 同一个文件从另一个标签页再打开时，以这次入口为准
+                    officeTabs.setProperty(tabIndex, "origin",
+                                           originTab === "artifacts" ? "artifacts" : "files")
+                    activateOfficeTab(tabIndex, originTab)
                     if (reloadExistingPreview) {
                         Qt.callLater(function() {
                             var host = officeViewsRepeater.itemAt(tabIndex)
@@ -5773,7 +5777,11 @@ ApplicationWindow {
                     refreshArtifactGroups()
                 }
 
-                function activateOfficeTab(index) {
+                /// originTab：从哪个固定标签页打开的（files / artifacts）。
+                /// 文档预览是「盖在所属那一页上」的，打开产物预览不能把中栏
+                /// 切回「输入文件」——那样固定标签会全部灰掉，文件树里的选择
+                /// 操作条也会浮到产物预览上。
+                function activateOfficeTab(index, originTab) {
                     if (index < 0 || index >= officeTabs.count)
                         return
                     var source = officeTabs.get(index)
@@ -5787,8 +5795,11 @@ ApplicationWindow {
                     ensureWorkspace()
                     // 中栏收起时打开文件要自动展开，否则预览没有落点
                     splitMiddleCollapsed = false
-                    // DICOM/体数据统一走阅片台，其它文件走预览页
-                    splitMiddleTab = file.kind === "medical" ? "reader" : "files"
+                    // DICOM/体数据统一走阅片台，其它文件回到它被打开的那一页
+                    var origin = String(originTab || source.origin || "")
+                    splitMiddleTab = file.kind === "medical"
+                            ? "reader"
+                            : (origin === "artifacts" ? "artifacts" : "files")
                     activeOfficeTabIndex = index
                     if (file.kind === "medical")
                         Qt.callLater(syncReaderSeriesStrip)
@@ -5913,7 +5924,7 @@ ApplicationWindow {
                         extension: info.ext || fileExtension(info.absolutePath),
                         folder: info.isDirectory === true
                     }
-                    openOfficeFile(file)
+                    openOfficeFile(file, "artifacts")
                 }
 
                 function closeOfficeDocument() {
@@ -7184,20 +7195,22 @@ ApplicationWindow {
 
                                     required property var modelData
 
-                                    // 选中口径：当前 tab 就是它；另外打开影像文档时
-                                    // activeOfficeTabIndex 会 >= 0，那条文档其实是显示在「阅片台」
-                                    // 这一页里的，所以「阅片台」也得算选中，否则三个标签全都灰着。
+                                    // 选中口径：当前 tab 就是它。打开了文档时，
+                                    // 文档显示在它所属的那一页：影像在「阅片台」，
+                                    // 其它文件在「输入文件 / 产物」，对应标签保持选中。
                                     readonly property bool active: {
                                         if (newTaskRec.splitMiddleTab !== modelData.key)
                                             return false
                                         if (newTaskRec.activeOfficeTabIndex < 0)
                                             return true
-                                        if (modelData.key !== "reader")
-                                            return false
                                         var idx = newTaskRec.activeOfficeTabIndex
                                         if (idx >= newTaskRec.officeTabs.count)
-                                            return false
-                                        return String(newTaskRec.officeTabs.get(idx).kind || "") === "medical"
+                                            return true
+                                        var kind = String(newTaskRec.officeTabs.get(idx).kind
+                                                          || "office")
+                                        if (modelData.key === "reader")
+                                            return kind === "medical"
+                                        return kind !== "medical"
                                     }
 
                                     width: middleFixedLabel.implicitWidth + 24
@@ -8775,8 +8788,10 @@ ApplicationWindow {
                         id: splitActionBar
 
                         // 只在「输入文件」标签页显示：切到阅片台/产物时不浮这条操作条
+                        // （产物/文档预览会盖住文件树，此时也不该浮在预览上）
                         visible: newTaskRec.splitSelection.length > 0
                                  && newTaskRec.splitMiddleTab === "files"
+                                 && !newTaskRec.officeDocumentVisible
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.bottom: parent.bottom
                         anchors.bottomMargin: 16

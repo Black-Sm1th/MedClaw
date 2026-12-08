@@ -1193,21 +1193,46 @@ body[data-stack-fallback] #viewportGrid[data-layout="single"] #container-3d {
 
 /* ── 顶部序列缩略图条（宿主动态填充） ───────────────────────── */
 .series-strip {
+  position: relative;
   flex: 0 0 auto;
-  height: 88px;
+  /* 76px 条目 + 上 8px + 下 14px（留给自绘滚动条） */
+  height: 100px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
 }
 .series-strip[hidden] { display: none; }
 .series-strip-track {
   display: flex;
+  align-items: flex-start;
   gap: 8px;
-  padding: 8px 12px;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px 14px;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+  /* 原生滚动条在 WebEngine 里是 overlay（不滚动时看不见），改用下面自绘的常驻条 */
+  scrollbar-width: none;
 }
 .series-strip-track::-webkit-scrollbar { height: 0; }
+.series-strip-scrollbar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 4px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .08);
+  display: none;
+}
+.series-strip-thumb {
+  height: 100%;
+  width: 40px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .28);
+  transition: background .12s ease;
+}
+.series-strip-thumb:hover { background: rgba(255, 255, 255, .45); }
 .strip-item {
   flex: 0 0 auto;
   width: 72px;

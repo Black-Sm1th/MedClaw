@@ -74,7 +74,96 @@ function buildItem(entry, activePath) {
   return item;
 }
 
+/**
+ * 自定义横向滚动条：Qt WebEngine / headless Chromium 用的是 overlay
+ * scrollbar（不滚动时不占位、看不见），序列多了就找不到「怎么回去看之前的」。
+ * 这里在缩略图条底部画一条常驻的滚动条，可拖动、可点击跳转。
+ */
+function ensureScrollbar(strip, track) {
+  let bar = strip.querySelector('.series-strip-scrollbar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'series-strip-scrollbar';
+    const thumb = document.createElement('div');
+    thumb.className = 'series-strip-thumb';
+    bar.appendChild(thumb);
+    strip.appendChild(bar);
+
+    const maxLeft = () => Math.max(0, track.scrollWidth - track.clientWidth);
+    const sync = () => {
+      const max = maxLeft();
+      if (max <= 0) {
+        bar.style.display = 'none';
+        return;
+      }
+      bar.style.display = 'block';
+      const viewWidth = track.clientWidth;
+      const thumbWidth = Math.max(28, Math.round(viewWidth * viewWidth / track.scrollWidth));
+      thumb.style.width = thumbWidth + 'px';
+      const travel = Math.max(0, viewWidth - thumbWidth);
+      thumb.style.transform = `translateX(${Math.round(travel * (track.scrollLeft / max))}px)`;
+    };
+
+    let dragging = false;
+    let dragStartX = 0;
+    let dragStartLeft = 0;
+    thumb.addEventListener('pointerdown', (event) => {
+      dragging = true;
+      dragStartX = event.clientX;
+      dragStartLeft = track.scrollLeft;
+      try { thumb.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    thumb.addEventListener('pointermove', (event) => {
+      if (!dragging) return;
+      const max = maxLeft();
+      const travel = Math.max(0, track.clientWidth - thumb.getBoundingClientRect().width);
+      if (travel <= 0 || max <= 0) return;
+      track.scrollLeft = Math.max(0, Math.min(max,
+        dragStartLeft + ((event.clientX - dragStartX) * max) / travel));
+    });
+    const endDrag = (event) => {
+      if (!dragging) return;
+      dragging = false;
+      try { thumb.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    };
+    thumb.addEventListener('pointerup', endDrag);
+    thumb.addEventListener('pointercancel', endDrag);
+    // 点轨道空白处：跳到对应比例
+    bar.addEventListener('pointerdown', (event) => {
+      if (event.target === thumb) return;
+      const rect = bar.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      track.scrollLeft = maxLeft() * ratio;
+      event.preventDefault();
+    });
+
+    track.addEventListener('scroll', sync, { passive: true });
+    window.addEventListener('resize', sync);
+    bar.__medclawSync = sync;
+  }
+  if (bar.__medclawSync) bar.__medclawSync();
+  return bar;
+}
+
 export function installSeriesStrip() {
+  // 缩略图条是横向滚动：鼠标只有竖向滚轮时，把滚轮转成横向滚动，
+  // 否则序列一多只能拖滚动条。
+  const track = document.getElementById(TRACK_ID);
+  if (track && !track.dataset.wheelBound) {
+    track.dataset.wheelBound = '1';
+    track.addEventListener('wheel', (event) => {
+      const max = track.scrollWidth - track.clientWidth;
+      if (max <= 0) return;
+      const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+      if (!delta) return;
+      event.preventDefault();
+      track.scrollLeft = Math.max(0, Math.min(max, track.scrollLeft + delta));
+    }, { passive: false });
+  }
+
   window.__medclawSetSeriesStrip = (items, activePath) => {
     const strip = document.getElementById(STRIP_ID);
     const track = document.getElementById(TRACK_ID);
@@ -102,6 +191,7 @@ export function installSeriesStrip() {
     if (current && current.scrollIntoView) {
       current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
+    ensureScrollbar(strip, track);
     return { ok: true, count: track.children.length };
   };
 }
