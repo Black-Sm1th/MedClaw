@@ -756,6 +756,44 @@ QStringList displayPairFromResult(const QJsonObject &root, const QDir &dir, QStr
     return pair;
 }
 
+/// 一份掩膜自己的标签表：同目录 质控.json/result.json 里写明了它才认。
+/// 一个病例目录里常常躺着好几个工具的分割结果，而 质控.json 只有一个：
+/// 后端按掩膜文件名把每份 display 存在 displays 里，这里按键取，取不到再退回
+/// 老的「display.mask 指向它才算」；别的掩膜宁可显示「标签 N」，也不能套别
+/// 的部位器官名。
+QJsonObject maskLabelsForMaskFile(const QString &maskPath)
+{
+    const QFileInfo maskInfo(maskPath);
+    if (!maskInfo.isFile())
+        return {};
+    const QDir dir = maskInfo.absoluteDir();
+    const QStringList jsonNames{
+        QStringLiteral("质控.json"), QStringLiteral("qc.json"), QStringLiteral("result.json")
+    };
+    for (const QString &name : jsonNames) {
+        const QJsonObject root = readJsonObjectFile(dir.filePath(name));
+        if (root.isEmpty())
+            continue;
+        const QJsonObject archived =
+            root.value(QStringLiteral("displays")).toObject().value(maskInfo.fileName()).toObject();
+        if (!archived.isEmpty()) {
+            const QJsonObject labels =
+                maskLabelsFromDisplay(archived.value(QStringLiteral("mask")).toObject());
+            if (!labels.isEmpty())
+                return labels;
+        }
+        QStringList pairMaskNames;
+        QJsonObject labels;
+        const QStringList pair = displayPairFromResult(root, dir, &pairMaskNames, &labels);
+        if (pair.size() < 2)
+            continue;
+        if (QFileInfo(pair.constLast()).fileName().compare(maskInfo.fileName(),
+                                                          Qt::CaseInsensitive) == 0)
+            return labels;
+    }
+    return {};
+}
+
 QStringList collectOverlayFromResults(const QFileInfo &info, QStringList *maskNames,
                                         QJsonObject *maskLabels = nullptr)
 {
@@ -763,6 +801,13 @@ QStringList collectOverlayFromResults(const QFileInfo &info, QStringList *maskNa
         const QString name = info.fileName().toLower();
         if (name != QStringLiteral("result.json") && !isVolumeName(name))
             return {};
+    }
+    // 打开的是具体影像（不是目录/result.json）时，质控只对「它自己写明的底图或掩膜」生效。
+    QString openedVolumeName;
+    const QString *openedFileName = nullptr;
+    if (info.isFile() && isVolumeName(info.fileName().toLower())) {
+        openedVolumeName = info.fileName();
+        openedFileName = &openedVolumeName;
     }
     const QStringList jsonPaths = candidateResultJsonPaths(info);
     QStringList preferred;
@@ -781,6 +826,17 @@ QStringList collectOverlayFromResults(const QFileInfo &info, QStringList *maskNa
         const QStringList pair = displayPairFromResult(root, dir, &names, &labels);
         if (pair.size() < 2)
             continue;
+        // 用户点的是具体某个影像时，只有这份质控自己写明的底图/掩膜才配得上：
+        // 否则同目录下另一个研究的质控会把它顶掉，连器官名都跟着串。
+        if (openedFileName != nullptr) {
+            const bool involved =
+                QFileInfo(pair.constFirst()).fileName().compare(
+                    *openedFileName, Qt::CaseInsensitive) == 0
+                || QFileInfo(pair.constLast()).fileName().compare(
+                       *openedFileName, Qt::CaseInsensitive) == 0;
+            if (!involved)
+                continue;
+        }
         const bool preferSeg = root.value(QStringLiteral("skill")).toString()
                                    .contains(QStringLiteral("seg"), Qt::CaseInsensitive)
             || jsonPath.contains(QStringLiteral("02_seg"), Qt::CaseInsensitive);
@@ -1017,7 +1073,7 @@ QString ViewerHost::openDocument(const QString &localPath, bool readOnly, const 
     m_currentPath = info.absoluteFilePath();
     m_medicalFiles.clear();
     m_medicalMaskNames.clear();
-    m_medicalMaskLabels = QJsonObject();
+    m_medicalMaskLabelsByFile.clear();
     m_medicalMode = false;
     m_readOnly = readOnly;
     // Downloads (WeChat/browser) often arrive with the Windows ReadOnly bit.
@@ -1115,7 +1171,9 @@ QString ViewerHost::openMedicalImage(const QString &localPath)
     m_currentPath = info.absoluteFilePath();
     m_medicalFiles = files;
     m_medicalMaskNames = overlayMaskNames;
-    m_medicalMaskLabels = overlayMaskLabels;
+    m_medicalMaskLabelsByFile.clear();
+    if (!overlayMaskLabels.isEmpty() && !overlayMaskNames.isEmpty())
+        m_medicalMaskLabelsByFile.insert(overlayMaskNames.constFirst(), overlayMaskLabels);
     m_medicalViewerMode = mode;
     m_medicalMode = true;
     m_readOnly = true;
@@ -1227,7 +1285,7 @@ void ViewerHost::closeDocument()
     m_sessionId.clear();
     m_medicalFiles.clear();
     m_medicalMaskNames.clear();
-    m_medicalMaskLabels = QJsonObject();
+    m_medicalMaskLabelsByFile.clear();
     m_medicalViewerMode.clear();
     m_medicalMode = false;
     m_readOnly = false;
@@ -1912,9 +1970,15 @@ QJsonObject ViewerHost::medicalManifest() const
             {QStringLiteral("modifiedAt"), info.lastModified().toMSecsSinceEpoch()},
             {QStringLiteral("role"), isMask ? QStringLiteral("mask") : QStringLiteral("image")}
         };
-        // 标签号 → 名字随清单下发，页面据此纠正内置器官表猜出来的名字
-        if (isMask && !m_medicalMaskLabels.isEmpty())
-            entry.insert(QStringLiteral("labels"), m_medicalMaskLabels);
+        // 标签号 → 名字随清单下发（按文件对号），页面据此纠正内置器官表猜出来的名字。
+        // 一个目录里混着几个工具的分割时，绝不能把别人的器官表盖到这份掩膜上。
+        if (isMask) {
+            QJsonObject labels = m_medicalMaskLabelsByFile.value(info.fileName());
+            if (labels.isEmpty())
+                labels = maskLabelsForMaskFile(info.absoluteFilePath());
+            if (!labels.isEmpty())
+                entry.insert(QStringLiteral("labels"), labels);
+        }
         files.append(entry);
     }
     return QJsonObject{

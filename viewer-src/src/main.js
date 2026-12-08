@@ -39,6 +39,7 @@ import {
   TrackballRotateTool,
   LengthTool,
   AngleTool,
+  annotation as csAnnotation,
   Enums as ToolsEnums,
 } from '@cornerstonejs/tools';
 
@@ -573,10 +574,11 @@ function normalizeMask(raw, index) {
     : 0.5;
   return {
     id: src.id != null ? String(src.id) : String(index + 1),
-    name: radarOrganName(src.label || src.id)
-      || src.name
+    // 条目自己带的名字优先；内置 RADAR 表只在来源确实像 RADAR 时才用
+    name: src.name
       || lutFirst.label
-      || `器官 ${index + 1}`,
+      || radarOrganNameForFile({ name: `${src.source || ''} ${src.id || ''}` }, src.label || src.id)
+      || `标签 ${src.label || src.id || index + 1}`,
     type: src.type || 'box',
     visible: isLabelmap ? src.visible === true : src.visible !== false,
     opacity,
@@ -4139,13 +4141,30 @@ function radarOrganName(label) {
   return RADAR_ORGAN_NAMES[id] || '';
 }
 
-function maskNameFromFile(file, label) {
+/**
+ * 内置 RADAR 表只给 RADAR 自己的掩膜用。以前所有标签图都套它，一个脑肿瘤
+ * mask（标签 1/2/3）就被叫成「肾上腺/主动脉/竖脊肌」——部位完全对不上。
+ */
+function radarOrganNameForFile(file, label) {
+  const name = String(file?.name || file?.relativePath || '');
+  return /radar|器官分割|器官标签|organ/i.test(name) ? radarOrganName(label) : '';
+}
+
+function maskNameFromFile(file, label, labelCount) {
+  // 宿主（质控.json）或文件条目自带的标签表最可信
+  const table = file?.labels;
+  if (table && typeof table === 'object') {
+    const name = table[String(label)] ?? table[label];
+    return name ? String(name) : `标签 ${label}`;
+  }
   const hosted = hostLabelName(file, label);
   if (hosted) return hosted;
-  const radar = radarOrganName(label);
+  const radar = radarOrganNameForFile(file, label);
   if (radar) return radar;
-  const stem = niftiStem(file?.name || file?.relativePath || 'mask');
-  return stem.replace(/[_-]+/g, ' ').trim() || 'Mask';
+  const stem = niftiStem(file?.name || file?.relativePath || 'mask').replace(/[_-]+/g, ' ').trim();
+  if (!stem) return `标签 ${label}`;
+  // 单标签掩膜的文件名本身就是一个结构名；多标签又没表时只报文件 + 编号，不猜器官
+  return Number(labelCount) === 1 ? stem : `${stem} 标签 ${label}`;
 }
 
 function niftiVoxelId(value) {
@@ -4256,7 +4275,7 @@ function summarizeLabelVolume(file, nx, ny, nz, pix, data, spatial = {}) {
     };
     return {
       id: `${file?.name || 'mask'}:${label}`,
-      name: maskNameFromFile(file, label),
+      name: maskNameFromFile(file, label, ids.length),
       type: 'labelmap',
       visible: false,
       centroid_ijk: centroid,
@@ -5486,8 +5505,32 @@ function setBlendMode() {
 // ============================================================
 // 重置
 // ============================================================
+// 清除所有测量标注（距离 / 角度）。复位视图时一并清掉，
+// 否则画过的测量线会留在视口里。
+function clearAllMeasurements() {
+  let removedCount = 0;
+  try {
+    const annotations = csAnnotation.state.getAllAnnotations() || [];
+    removedCount = annotations.length;
+    if (removedCount > 0) {
+      csAnnotation.state.removeAllAnnotations();
+    }
+  } catch (error) {
+    console.warn('清除测量标注失败:', error);
+    return 0;
+  }
+  if (removedCount > 0) {
+    // removeAllAnnotations 会触发 ANNOTATION_REMOVED，标注渲染层自己删 SVG；
+    // 这里再补一次渲染，避免某些视口残留到下一帧。
+    try { safeRenderViewports(); } catch { /* ignore */ }
+  }
+  return removedCount;
+}
+
 function resetViews() {
   if (!renderingEngine || !hasData) return;
+
+  const clearedMeasurements = clearAllMeasurements();
 
   const axial = getAxialViewport();
   if (isStackViewport(axial)) {
@@ -5495,6 +5538,9 @@ function resetViews() {
     applyPresetToViewports(activePreset || 'soft');
     try { axial.render(); } catch { /* ignore */ }
     refreshHud();
+    if (clearedMeasurements > 0) {
+      setStatus(`视图已重置，已清除 ${clearedMeasurements} 个测量标注`);
+    }
     return;
   }
 
@@ -5517,7 +5563,9 @@ function resetViews() {
   }
 
   applyPresetToViewports('soft');
-  setStatus('视图已重置');
+  setStatus(clearedMeasurements > 0
+    ? `视图已重置，已清除 ${clearedMeasurements} 个测量标注`
+    : '视图已重置');
 }
 
 // ============================================================
@@ -5723,9 +5771,12 @@ async function loadFromHostEntries(entries) {
   if (list.some((entry) => isVolumeFile({ name: entry.name || entry.url || '' }))) {
     const files = list.map((entry) => ({
       name: entry.name || entry.url || 'volume',
+      relativePath: entry.relativePath,
       url: entry.url,
       role: entry.role || (isNiftiMaskName(entry.name || '') ? 'mask' : 'image'),
       __medclawSourceUrl: absoluteUrl(entry.url),
+      // 宿主（ViewerHost）按掩膜文件对号下发的标签表，别在这里丢掉
+      labels: entry.labels,
     }));
     const { images: volumeImages, masks: volumeMasks } = splitNiftiFiles(files);
     const volumeFile = volumeImages[0] || volumeMasks[0];

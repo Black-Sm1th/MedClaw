@@ -97,9 +97,10 @@ private:
     QString m_viewerRootOverride;
     QStringList m_medicalFiles;
     QStringList m_medicalMaskNames;
-    // 掩膜标签号 → 中文名（来自 质控.json 的 display.mask.labels），
-    // 随 manifest 下发给页面，用来纠正页面内置器官表猜出来的名字。
-    QJsonObject m_medicalMaskLabels;
+    // 掩膜标签号 → 中文名（来自 质控.json 的 display.mask.labels），按掩膜文件名
+    // 分开放：一个目录里同时躺着几个工具的结果时，只有质控自己写明的那个掩膜能
+    // 带名字，别的掩膜显示「标签 N」，绝不串用别的部位器官名。
+    QHash<QString, QJsonObject> m_medicalMaskLabelsByFile;
     QString m_medicalViewerMode;
     bool m_readOnly = false;
     bool m_medicalMode = false;
