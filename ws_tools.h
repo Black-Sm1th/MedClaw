@@ -29,14 +29,14 @@ public:
     void applyToolPolicyFromConfig(const QJsonObject &config, const QString &agentId);
 
     /**
-     * @brief 在完整配置中更新单个 Agent 的工具策略
+     * @brief 在完整配置中更新一个 Agent 的指定工具
      *
      * 返回值用于 config.set，避免 config.patch 触发 Gateway 重启。
      */
-    QJsonObject buildFullConfigWithToolToggle(const QJsonObject &fullConfig,
-                                              const QString &agentId,
-                                              const QString &toolId,
-                                              bool enable) const;
+    QJsonObject buildFullConfigWithToolToggles(const QJsonObject &fullConfig,
+                                               const QString &agentId,
+                                               const QStringList &toolIds,
+                                               bool enable) const;
 
     /**
      * @brief 在 fullConfig 上修改指定 agent 的 skills 白名单，返回完整 config
@@ -56,8 +56,6 @@ public:
     QJsonObject buildFullConfigWithAgentSkillsAllowlist(const QJsonObject &fullConfig,
                                                         const QString &agentId,
                                                         const QStringList &enabledSkillNames) const;
-
-    void setLocalToolEnabled(const QString &toolId, bool enabled);
 
     /**
      * @brief 在 fullConfig 上修改指定 agent 的 tools.deny，返回修改后的完整 config

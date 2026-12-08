@@ -141,14 +141,13 @@ void WsTools::applyToolPolicyFromConfig(const QJsonObject &config, const QString
     }
 }
 
-QJsonObject WsTools::buildFullConfigWithToolToggle(const QJsonObject &fullConfig,
-                                                   const QString &agentId,
-                                                   const QString &toolId,
-                                                   const bool enable) const
+QJsonObject WsTools::buildFullConfigWithToolToggles(const QJsonObject &fullConfig,
+                                                    const QString &agentId,
+                                                    const QStringList &toolIds,
+                                                    const bool enable) const
 {
     const QString aid = agentId.trimmed();
-    const QString tid = toolId.trimmed();
-    if (aid.isEmpty() || tid.isEmpty())
+    if (aid.isEmpty() || toolIds.isEmpty())
         return QJsonObject();
 
     QJsonObject result = fullConfig;
@@ -168,23 +167,27 @@ QJsonObject WsTools::buildFullConfigWithToolToggle(const QJsonObject &fullConfig
     QJsonObject tools = agentEntry.value(QStringLiteral("tools")).toObject();
 
     QStringList deny = jsonStringList(tools.value(QStringLiteral("deny")).toArray());
-    QStringList allow = jsonStringList(tools.value(QStringLiteral("allow")).toArray());
+    const QStringList previousAllow = jsonStringList(tools.value(QStringLiteral("allow")).toArray());
+    QStringList allow = previousAllow;
     QStringList alsoAllow = jsonStringList(tools.value(QStringLiteral("alsoAllow")).toArray());
 
-    if (enable) {
-        deny.removeAll(tid);
-        if (!allow.isEmpty()) {
-            if (!allow.contains(tid))
-                allow.append(tid);
-        } else if (!alsoAllow.contains(tid)) {
-            alsoAllow.append(tid);
+    for (const QString &tid : toolIds) {
+        if (enable) {
+            deny.removeAll(tid);
+            QStringList &enabledList = previousAllow.isEmpty() ? alsoAllow : allow;
+            if (!enabledList.contains(tid))
+                enabledList.append(tid);
+        } else {
+            allow.removeAll(tid);
+            alsoAllow.removeAll(tid);
+            if (!deny.contains(tid))
+                deny.append(tid);
         }
-    } else {
-        allow.removeAll(tid);
-        alsoAllow.removeAll(tid);
-        if (!deny.contains(tid))
-            deny.append(tid);
     }
+
+    // Removing the entire allowlist would also enable tools outside the selection.
+    if (allow.isEmpty())
+        allow = previousAllow;
 
     tools[QStringLiteral("deny")] = toJsonArray(deny);
     if (!allow.isEmpty())
@@ -318,21 +321,6 @@ QJsonObject WsTools::buildFullConfigWithAgentSkillsAllowlist(
 
     qDebug() << "[SkillSave] allowlist agentId=" << aid << "count=" << skillsArr.size();
     return result;
-}
-
-void WsTools::setLocalToolEnabled(const QString &toolId, const bool enabled)
-{
-    const QString tid = toolId.trimmed();
-    if (tid.isEmpty())
-        return;
-    for (int i = 0; i < m_toolList.count(); ++i) {
-        QVariantMap e = m_toolList[i].toMap();
-        if (e.value(QStringLiteral("toolId")).toString().trimmed() != tid)
-            continue;
-        e[QStringLiteral("enabled")] = enabled;
-        m_toolList[i] = e;
-        break;
-    }
 }
 
 QJsonObject WsTools::buildFullConfigWithBatchToolPolicy(const QJsonObject &fullConfig,

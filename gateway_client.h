@@ -60,6 +60,8 @@
 #include "ws_skill.h"
 #include "ws_tools.h"
 
+class QProcess;
+
 class GatewayClient : public QObject
 {
     Q_OBJECT
@@ -105,6 +107,7 @@ class GatewayClient : public QObject
     Q_PROPERTY(
         bool docxTemplatesLoading READ docxTemplatesLoading NOTIFY docxTemplatesLoadStateChanged)
     Q_PROPERTY(bool toolInstallBusy READ toolInstallBusy NOTIFY toolInstallStateChanged)
+    Q_PROPERTY(bool toolPolicyBusy READ toolPolicyBusy NOTIFY toolPolicyBusyChanged)
     Q_PROPERTY(int toolInstallProgress READ toolInstallProgress NOTIFY toolInstallStateChanged)
     Q_PROPERTY(QString toolInstallMessage READ toolInstallMessage NOTIFY toolInstallStateChanged)
     Q_PROPERTY(QString toolInstallingId READ toolInstallingId NOTIFY toolInstallStateChanged)
@@ -226,6 +229,7 @@ public:
     QVariantList docxTemplates() const;
     bool docxTemplatesLoading() const;
     bool toolInstallBusy() const;
+    bool toolPolicyBusy() const;
     int toolInstallProgress() const;
     QString toolInstallMessage() const;
     QString toolInstallingId() const;
@@ -570,6 +574,10 @@ public:
                                          bool enabled,
                                          const QString &pluginId = QString());
 
+    Q_INVOKABLE void setAgentToolsEnabled(const QString &agentId,
+                                         const QVariantList &tools,
+                                         bool enabled);
+
     /**
      * @brief 批量设置工具启用状态，单次 config.set 写入完整配置
      */
@@ -723,6 +731,7 @@ signals:
     void docxTemplatesChanged();              ///< DOCX 预设模板目录更新
     void docxTemplatesLoadStateChanged();     ///< DOCX 模板目录加载状态更新
     void toolInstallStateChanged();           ///< 工具安装进度或状态更新
+    void toolPolicyBusyChanged();
     void pendingNewAgentSkillPolicyChanged(); ///< 新建 agent 前技能暂存变更
 
 private slots:
@@ -1012,10 +1021,11 @@ private:
     QString sendConfigMutation(const QString &method, const QJsonObject &params);
     void maybeRetryStashedConfigMutationAfterGet();
     static bool looksLikeConfigHashStaleError(const QString &errMsg);
-    void applyPendingInstalledToolPolicy();
-    void finishToolInstall(const QString &errorMessage = QString());
+    void refreshPendingToolPolicy();
+    void applyPendingToolPolicy();
+    void finishToolPolicy(const QString &errorMessage = QString());
+    void startNextToolPlugin(QProcess *process, const QString &scriptPath, const QString &stateDir);
     void consumeToolInstallOutput(const QByteArray &bytes, bool flush = false);
-    bool pluginNeedsProvisioning(const QString &pluginId, const QString &backendRoot) const;
     void consumeAgentInstallOutput(const QByteArray &bytes, bool flush = false);
     void finishAgentInstall(bool success, const QString &message);
 
@@ -1215,11 +1225,19 @@ private:
     int m_toolInstallProgress = 0;
     QString m_toolInstallMessage;
     QString m_toolInstallingId;
-    QString m_pendingToolInstallAgentId;
-    QString m_pendingToolInstallConfigGetReqId;
-    QString m_pendingToolInstallMutationReqId;
+    QString m_pendingToolPolicyAgentId;
+    QStringList m_pendingToolPolicyIds;
+    bool m_pendingToolPolicyEnabled = false;
+    QString m_pendingToolPolicyConfigGetReqId;
+    QString m_pendingToolPolicyMutationReqId;
+    bool m_toolPolicyRetried = false;
+    bool m_toolPolicySaved = false;
+    struct ToolPluginInstall {
+        QString pluginId;
+        QString toolId;
+    };
+    QList<ToolPluginInstall> m_pendingToolPlugins;
     QByteArray m_toolInstallStdoutBuffer;
-    bool m_toolInstallScriptFinished = false;
     bool m_agentInstallBusy = false;
     int m_agentInstallProgress = 0;
     QString m_agentInstallMessage;

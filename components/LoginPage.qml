@@ -10,6 +10,7 @@ Item {
     // 影像版不再要「领域卡片 + 登录」那一屏（设计稿 5626-73454 已废弃），
     // 直接进手机号表单（设计稿 5627-83678）
     property bool showPhoneForm: imagingEdition
+    property string loggedOutAccount: ""
     property int resendSeconds: 0
     property bool initializing: false
     property int startupEllipsisCount: 0
@@ -34,6 +35,21 @@ Item {
                                               ? ["loginShortcut1.png", "loginShortcut3-sp.png", "loginShortcut6-sp.png"]
                                               : ["loginShortcut1.png", "loginShortcut2.png", "loginShortcut3.png",
                                                  "loginShortcut4.png", "loginShortcut5.png", "loginShortcut6.png"]
+
+    function resetForm() {
+        showPhoneForm = imagingEdition || loggedOutAccount.length > 0
+        resendSeconds = 0
+        phoneInput.text = useEnterpriseCredentials ? "" : loggedOutAccount.trim().replace(/^\+86\s*/, "")
+        codeInput.clear()
+        usernameInput.text = useEnterpriseCredentials ? loggedOutAccount : ""
+        passwordInput.clear()
+        authController.clearError()
+    }
+
+    function prefillAfterLogout(account) {
+        loggedOutAccount = account
+        resetForm()
+    }
 
     function sendCode() { authController.sendSmsCode(phoneInput.text) }
     function submitLogin() {
@@ -291,6 +307,7 @@ Item {
                 textColor: Theme.textSolid
                 placeholderColor: Theme.textFaint
                 placeholderText: "请输入账号"
+                onAccepted: loginPage.submitLogin()
                 onTextChanged: authController.clearError()
             }
             SingleLineTextInput {
@@ -353,6 +370,7 @@ Item {
                 inputMethodHints: Qt.ImhFormattedNumbersOnly
                 visible: authController.internalApiHostInputEnabled
                 onTextChanged: authController.clearError()
+                onAccepted: loginPage.submitLogin()
                 onEditingFinished: {
                     if (!authController.setInternalApiHost(text))
                         text = authController.internalApiHost
@@ -478,6 +496,10 @@ Item {
     Timer { interval: 1000; repeat: true; running: loginPage.resendSeconds > 0; onTriggered: loginPage.resendSeconds-- }
     Connections {
         target: authController
+        function onLoggedInChanged() {
+            if (authController.loggedIn)
+                loginPage.loggedOutAccount = ""
+        }
         function onSmsCodeSent() { loginPage.resendSeconds = 60; codeInput.forceActiveFocus() }
         function onErrorMessageChanged() {
             if (authController.errorMessage.length > 0)
@@ -485,15 +507,7 @@ Item {
         }
     }
     onVisibleChanged: {
-        if (visible && !initializing) {
-            // 影像版直接停在表单页，其它版本仍从「欢迎 + 领域卡片」开始
-            showPhoneForm = imagingEdition
-            resendSeconds = 0
-            phoneInput.clear()
-            codeInput.clear()
-            usernameInput.clear()
-            passwordInput.clear()
-            authController.clearError()
-        }
+        if (visible && !initializing)
+            resetForm()
     }
 }

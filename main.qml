@@ -3802,7 +3802,12 @@ ApplicationWindow {
                     enabled: !authController.busy
                     hoverEnabled: true
                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onClicked: { accountPopup.close(); authController.logout() }
+                    onClicked: {
+                        const account = authController.phone
+                        accountPopup.close()
+                        authController.logout()
+                        loginPage.prefillAfterLogout(account)
+                    }
                 }
             }
         }
@@ -14832,7 +14837,7 @@ ApplicationWindow {
                 // 设计稿 5506-41017：只有「医学影像处理」这个分类的 chip 用
                 // ✦ 星辉图标 + 浅蓝底 + 蓝字这一套，其它分类保持灰底
                 readonly property string imagingToolsCategoryLabel: "医学影像处理"
-                // 清单中标记为“盒子上才有”的工具仅供 B 端内网版本使用。
+                // 盒子工具支持 B 端内网，以及已配置影像服务 IP 的 B 端公网。
                 readonly property var desktopOnlyImagingToolIds: [
                     "imaging_neurodesk_run", "imaging_nd_dcm2niix",
                     "imaging_nd_dcm2bids", "imaging_nd_heudiconv",
@@ -14856,6 +14861,55 @@ ApplicationWindow {
                 property string selectedToolPrimaryCategory: allToolCategoriesLabel
                 property string selectedToolSecondaryCategory: "全部"
                 readonly property var toolCategoryTree: ToolCategories.categoryTree
+                readonly property var categoryTools: filteredTools(
+                    selectedToolPrimaryCategory, selectedToolSecondaryCategory, "")
+                readonly property var visibleTools: toolSearchText.trim()
+                    ? filteredTools(selectedToolPrimaryCategory, selectedToolSecondaryCategory,
+                                    toolSearchText.trim().toLowerCase())
+                    : categoryTools
+                readonly property var configurableCategoryTools: categoryTools.filter(function(tool) {
+                    return !toolsSettingRec.toolUnavailableInCurrentBuild(tool)
+                })
+                readonly property bool allCategoryToolsEnabled: configurableCategoryTools.length > 0
+                    && configurableCategoryTools.every(function(tool) { return tool.enabled === true })
+                readonly property bool canChangeTools: wsClient.connectionState === 3
+                    && !wsClient.toolPolicyBusy && !wsClient.agentInstallBusy
+
+                component ToolSwitch: Switch {
+                    id: toolSwitch
+                    required property bool toolChecked
+                    signal changeRequested(bool enabled)
+                    checked: toolChecked
+                    onToggled: {
+                        const requested = checked
+                        checked = Qt.binding(function() { return toolSwitch.toolChecked })
+                        changeRequested(requested)
+                    }
+                    HoverHandler {
+                        cursorShape: toolSwitch.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    }
+                    indicator: Rectangle {
+                        implicitWidth: 44
+                        implicitHeight: 22
+                        x: toolSwitch.leftPadding
+                        anchors.verticalCenter: parent.verticalCenter
+                        radius: 11
+                        color: toolSwitch.checked ? Theme.accent : Theme.disabledTrack
+                        opacity: toolSwitch.enabled ? 1 : 0.55
+                        Behavior on color { ColorAnimation { duration: 150 } }
+                        Rectangle {
+                            x: toolSwitch.checked ? parent.width - width - 3 : 3
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 18
+                            height: 18
+                            radius: 9
+                            color: Theme.textInverse
+                            Behavior on x {
+                                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                            }
+                        }
+                    }
+                }
 
                 onVisibleChanged: {
                     if (!visible)
@@ -14898,7 +14952,8 @@ ApplicationWindow {
                     return desktopOnlyImagingToolIds.indexOf(toolId) >= 0
                             && !(buildProductB
                                  && (buildInternalNetwork
-                                     || authController.apiEnvironment === "internal"))
+                                     || authController.apiEnvironment === "internal"
+                                     || authController.internalApiHost.length > 0))
                 }
 
                 function categoryNode(primaryCategory) {
@@ -14990,10 +15045,9 @@ ApplicationWindow {
                     return count
                 }
 
-                function filteredTools(primaryCategory, secondaryCategory) {
+                function filteredTools(primaryCategory, secondaryCategory, search) {
                     var result = []
                     var list = wsClient.toolList || []
-                    var search = toolSearchText.trim().toLowerCase()
                     for (var i = 0; i < list.length; i++) {
                         var t = list[i]
                         var classification = categoryForTool(t)
@@ -15018,6 +15072,14 @@ ApplicationWindow {
                         result.push(t)
                     }
                     return result
+                }
+
+                function setCategoryToolsEnabled(enabled) {
+                    const changes = configurableCategoryTools.filter(function(tool) {
+                        return (tool.enabled === true) !== enabled
+                    })
+                    if (changes.length > 0)
+                        wsClient.setAgentToolsEnabled("main", changes, enabled)
                 }
 
                 Column{
@@ -15112,50 +15174,85 @@ ApplicationWindow {
                         }
                     }
 
-                    // 二级分类也用 Flow 换行：12 个组一行放不下，原来用横向 Flickable
-                    // 会被裁在右边看不见后面的组。
-                    Flow {
-                        id: toolsSecondaryCategoryBar
+                    Item {
+                        id: toolsCategoryRow
                         width: parent.width - 120
-                        spacing: 8
-                        visible: toolsSettingRec.selectedToolPrimaryCategory
-                                && toolsSettingRec.selectedToolPrimaryCategory
-                                   !== toolsSettingRec.allToolCategoriesLabel
-                        height: visible ? childrenRect.height : 0
+                        height: Math.max(toolsSecondaryCategoryBar.height, toolsCategoryActions.height)
 
-                        Repeater {
-                            model: toolsSettingRec.visibleSecondaryCategories(
-                                       toolsSettingRec.selectedToolPrimaryCategory)
+                        Flow {
+                            id: toolsSecondaryCategoryBar
+                            anchors.left: parent.left
+                            anchors.right: toolsCategoryActions.left
+                            anchors.rightMargin: 16
+                            anchors.top: parent.top
+                            spacing: 8
+                            visible: toolsSettingRec.selectedToolPrimaryCategory
+                                    && toolsSettingRec.selectedToolPrimaryCategory
+                                       !== toolsSettingRec.allToolCategoriesLabel
+                            height: visible ? implicitHeight : 0
 
-                            delegate: Rectangle {
-                                readonly property bool selected:
-                                    toolsSettingRec.selectedToolSecondaryCategory === modelData
-                                width: toolSecondaryCategoryLabel.implicitWidth + 22
-                                height: 30
-                                radius: 15
-                                color: selected ? Theme.accentSoftBg
-                                     : toolSecondaryCategoryMouse.containsMouse ? Theme.surfaceMuted
-                                     : Theme.surfaceAlt
-                                border.width: selected ? 1 : 0
-                                border.color: Theme.accentSoftBg
+                            Repeater {
+                                model: toolsSettingRec.visibleSecondaryCategories(
+                                           toolsSettingRec.selectedToolPrimaryCategory)
 
-                                Label {
-                                    id: toolSecondaryCategoryLabel
-                                    anchors.centerIn: parent
-                                    text: modelData + " (" + toolsSettingRec.toolCount(
-                                              toolsSettingRec.selectedToolPrimaryCategory,
-                                              modelData) + ")"
-                                    font.pixelSize: 13
-                                    font.weight: parent.selected ? Font.Medium : Font.Normal
-                                    color: parent.selected ? Theme.accent : Theme.textTertiary
+                                delegate: Rectangle {
+                                    readonly property bool selected:
+                                        toolsSettingRec.selectedToolSecondaryCategory === modelData
+                                    width: toolSecondaryCategoryLabel.implicitWidth + 22
+                                    height: 30
+                                    radius: 15
+                                    color: selected ? Theme.accentSoftBg
+                                         : toolSecondaryCategoryMouse.containsMouse ? Theme.surfaceMuted
+                                         : Theme.surfaceAlt
+                                    border.width: selected ? 1 : 0
+                                    border.color: Theme.accentSoftBg
+
+                                    Label {
+                                        id: toolSecondaryCategoryLabel
+                                        anchors.centerIn: parent
+                                        text: modelData + " (" + toolsSettingRec.toolCount(
+                                                  toolsSettingRec.selectedToolPrimaryCategory,
+                                                  modelData) + ")"
+                                        font.pixelSize: 13
+                                        font.weight: parent.selected ? Font.Medium : Font.Normal
+                                        color: parent.selected ? Theme.accent : Theme.textTertiary
+                                    }
+
+                                    MouseArea {
+                                        id: toolSecondaryCategoryMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: toolsSettingRec.selectedToolSecondaryCategory = modelData
+                                    }
                                 }
+                            }
+                        }
 
-                                MouseArea {
-                                    id: toolSecondaryCategoryMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: toolsSettingRec.selectedToolSecondaryCategory = modelData
+                        Row {
+                            id: toolsCategoryActions
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            height: Math.max(30, implicitHeight)
+                            spacing: 8
+
+                            Label {
+                                id: categoryToolsLabel
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("打开所有工具")
+                                font.pixelSize: 14
+                                color: categoryToolsSwitch.enabled ? Theme.textPrimary : Theme.textTertiary
+                            }
+
+                            ToolSwitch {
+                                id: categoryToolsSwitch
+                                anchors.verticalCenter: parent.verticalCenter
+                                Accessible.name: categoryToolsLabel.text
+                                toolChecked: toolsSettingRec.allCategoryToolsEnabled
+                                enabled: toolsSettingRec.canChangeTools
+                                         && toolsSettingRec.configurableCategoryTools.length > 0
+                                onChangeRequested: function(enabled) {
+                                    toolsSettingRec.setCategoryToolsEnabled(enabled)
                                 }
                             }
                         }
@@ -15166,7 +15263,7 @@ ApplicationWindow {
                         width: parent.width - 120
                         height: Math.max(0, toolsSettingRec.height
                                          - toolsPrimaryCategoryBar.height
-                                         - toolsSecondaryCategoryBar.height - 64)
+                                         - toolsCategoryRow.height - 64)
                         clip: true
                         ScrollBar.vertical.policy: ScrollBar.AlwaysOff
 
@@ -15176,9 +15273,7 @@ ApplicationWindow {
                             spacing: 12
 
                             Label {
-                                visible: toolsSettingRec.filteredTools(
-                                    toolsSettingRec.selectedToolPrimaryCategory,
-                                    toolsSettingRec.selectedToolSecondaryCategory).length === 0
+                                visible: toolsSettingRec.visibleTools.length === 0
                                 width: parent.width
                                 horizontalAlignment: Text.AlignHCenter
                                 topPadding: 40
@@ -15203,9 +15298,7 @@ ApplicationWindow {
                                 property real cellWidth: columns === 2 ? (width - spacing) / 2 : width
 
                                 Repeater {
-                                    model: toolsSettingRec.filteredTools(
-                                        toolsSettingRec.selectedToolPrimaryCategory,
-                                        toolsSettingRec.selectedToolSecondaryCategory)
+                                    model: toolsSettingRec.visibleTools
 
                                     delegate: Rectangle {
                                         id: toolCard
@@ -15291,48 +15384,18 @@ ApplicationWindow {
                                                         y: -height - 8
                                                     }
 
-                                                    Switch {
+                                                    ToolSwitch {
                                                         id: toolEnabledSwitch
                                                         anchors.fill: parent
-                                                        checked: modelData.enabled === true
+                                                        toolChecked: modelData.enabled === true
                                                         enabled: !toolCard.unavailableInCurrentBuild
-                                                                 && wsClient.connectionState === 3
-                                                                 && !wsClient.toolInstallBusy
-                                                                 && !wsClient.agentInstallBusy
-                                                        onToggled: {
+                                                                 && toolsSettingRec.canChangeTools
+                                                        onChangeRequested: function(enabled) {
                                                             wsClient.setAgentToolEnabled(
                                                                 "main",
                                                                 modelData.toolId || "",
-                                                                checked,
+                                                                enabled,
                                                                 modelData.pluginId || "")
-                                                        }
-                                                        HoverHandler {
-                                                            cursorShape: toolEnabledSwitch.enabled
-                                                                         ? Qt.PointingHandCursor
-                                                                         : Qt.ArrowCursor
-                                                        }
-                                                        indicator: Rectangle {
-                                                            implicitWidth: 44
-                                                            implicitHeight: 22
-                                                            x: toolEnabledSwitch.leftPadding
-                                                            radius: 11
-                                                            color: toolEnabledSwitch.checked ? Theme.accent : Theme.disabledTrack
-                                                            opacity: toolEnabledSwitch.enabled ? 1 : 0.55
-                                                            Behavior on color { ColorAnimation { duration: 150 } }
-                                                            Rectangle {
-                                                                x: toolEnabledSwitch.checked ? parent.width - width - 3 : 3
-                                                                y: parent.height / 2 - height / 2
-                                                                width: 18
-                                                                height: 18
-                                                                radius: 9
-                                                                color: Theme.textInverse
-                                                                Behavior on x {
-                                                                    NumberAnimation {
-                                                                        duration: 150
-                                                                        easing.type: Easing.OutCubic
-                                                                    }
-                                                                }
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -20436,6 +20499,7 @@ ApplicationWindow {
     }
 
     LoginPage {
+        id: loginPage
         governmentEdition: window.governmentEdition
         imagingEdition: window.imagingEdition
         anchors.left: parent.left
