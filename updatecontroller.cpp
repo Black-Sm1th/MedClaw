@@ -32,7 +32,7 @@ namespace {
 const char productionApiBaseUrl[] = "https://www.aethermind.cn/aether";
 const char testApiBaseUrl[] = "http://111.6.178.34:23212/aether";
 const char internalApiBaseUrl[] = "http://127.0.0.1:8002";
-const QString clientVersion(QStringLiteral("v2.1.1"));
+const QString clientVersion(QStringLiteral("v2.1.2"));
 
 QString clientDisplayVersion()
 {
