@@ -1068,7 +1068,7 @@ GatewayClient::GatewayClient(QObject *parent)
         }
         const QString reqId = sendRequest(
             QStringLiteral("chat.history"),
-            m_session.buildChatHistoryParams(viewKey, 500));
+            m_session.buildChatHistoryParams(viewKey));
         if (!reqId.isEmpty())
             m_visibleHistoryRefreshReqSessions.insert(reqId, viewKey);
     });
@@ -1086,7 +1086,7 @@ GatewayClient::GatewayClient(QObject *parent)
             return;
         const QString reqId = sendRequest(
             QStringLiteral("chat.history"),
-            m_session.buildChatHistoryParams(viewKey, 500));
+            m_session.buildChatHistoryParams(viewKey));
         m_toolResultRefreshReqSessions.insert(reqId, viewKey);
         QTimer::singleShot(900, this, [this, viewKey]() {
             if (m_state != Connected)
@@ -1098,7 +1098,7 @@ GatewayClient::GatewayClient(QObject *parent)
                 return;
             const QString retryId = sendRequest(
                 QStringLiteral("chat.history"),
-                m_session.buildChatHistoryParams(viewKey, 500));
+                m_session.buildChatHistoryParams(viewKey));
             m_toolResultRefreshReqSessions.insert(retryId, viewKey);
         });
     });
@@ -3616,7 +3616,7 @@ void GatewayClient::switchCollaborationViewSession(const QString &sessionKey)
     setCurrentViewSessionKeyInternal(key);
     beginViewHistoryLoad(key, sessionChanged);
     getAgentIdentity(key);
-    m_viewHistoryRequestId = requestChatHistory(key, 200);
+    m_viewHistoryRequestId = requestChatHistory(key);
     m_visibleHistoryRefreshTimer.start();
 }
 
@@ -5272,7 +5272,7 @@ void GatewayClient::loadCronTaskConversationHistory(const QString &taskSessionKe
     const QString key = taskSessionKey.trimmed();
     const QString jobId = cronJobIdFromSessionKey(key);
     if (key.isEmpty() || jobId.isEmpty()) {
-        m_viewHistoryRequestId = requestChatHistory(key, 200);
+        m_viewHistoryRequestId = requestChatHistory(key);
         return;
     }
 
@@ -5330,7 +5330,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
               });
 
     if (orderedRuns.isEmpty()) {
-        m_viewHistoryRequestId = requestChatHistory(taskKey, 200);
+        m_viewHistoryRequestId = requestChatHistory(taskKey);
         return;
     }
 
@@ -5345,7 +5345,7 @@ void GatewayClient::startCronTaskHistoryMerge(const QString &taskSessionKey,
                                        .toString();
         const QString reqId = sendRequest(
             QStringLiteral("chat.history"),
-            m_session.buildChatHistoryParams(sessionKey, 500));
+            m_session.buildChatHistoryParams(sessionKey));
         PendingCronHistoryRequest pending;
         pending.generation = m_cronHistoryGeneration;
         pending.order = i;
@@ -7139,7 +7139,7 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             && failedCronRuns.generation == m_cronHistoryGeneration
             && failedCronRuns.taskSessionKey == m_currentTaskSessionKey
             && failedCronRuns.taskSessionKey == m_currentViewSessionKey) {
-            m_viewHistoryRequestId = requestChatHistory(failedCronRuns.taskSessionKey, 200);
+            m_viewHistoryRequestId = requestChatHistory(failedCronRuns.taskSessionKey);
         }
         completeCronTaskHistoryPart(id, QVariantList(), false);
         const QString failedChatSession = m_chatSendReqSession.take(id);
@@ -9465,7 +9465,7 @@ void GatewayClient::switchTaskSession(const QString &sessionKey)
         m_viewHistorySessionKey.clear();
         emit historyLoaded(QVariantList());
     } else {
-        m_viewHistoryRequestId = requestChatHistory(key, 200);
+        m_viewHistoryRequestId = requestChatHistory(key);
     }
     refreshSessions();
     if (localCronPlaceholder)
@@ -9516,7 +9516,7 @@ void GatewayClient::applyAgentSwitch(const QString &agentId, bool shouldLoadHist
     getAgentIdentity(sessionKey);
     if (shouldLoadHistory && !sessionKey.isEmpty()) {
         beginViewHistoryLoad(sessionKey, sessionChanged);
-        m_viewHistoryRequestId = requestChatHistory(sessionKey, 200);
+        m_viewHistoryRequestId = requestChatHistory(sessionKey);
     }
     refreshSessions();
     if (!m_pendingSessionModelId.isEmpty())

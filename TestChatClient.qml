@@ -1314,7 +1314,7 @@ ApplicationWindow {
                                         testAddLog("\u25b6 \u5207\u6362\u5728\u7ebf\u4f1a\u8bdd \u2192 " + key)
                                         wsClient.currentSessionKey = key
                                         wsClient.getAgentIdentity(key)
-                                        wsClient.loadChatHistory(key, 200)
+                                        wsClient.loadChatHistory(key)
                                         wsClient.patchSessionModel("")
                                     }
                                 }

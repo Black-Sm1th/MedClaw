@@ -129,8 +129,11 @@ public:
     /// 构建 messages.list 请求参数（加载历史消息）
     QJsonObject buildLoadHistoryParams() const;
 
+    // Use the same history window when opening and refreshing a conversation.
+    static constexpr int DefaultChatHistoryLimit = 500;
     /// 构建 chat.history 请求参数（切换 agent 时加载历史）
-    QJsonObject buildChatHistoryParams(const QString &sessionKey, int limit = 200) const;
+    QJsonObject buildChatHistoryParams(const QString &sessionKey,
+                                       int limit = DefaultChatHistoryLimit) const;
     /// 构建 agent.identity.get 请求参数
     QJsonObject buildAgentIdentityParams(const QString &sessionKey) const;
 

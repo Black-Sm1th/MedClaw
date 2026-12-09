@@ -540,7 +540,8 @@ public:
     Q_INVOKABLE void getAgentIdentity(const QString &sessionKey = QString());
 
     /// 加载指定会话的聊天历史（发送 chat.history RPC）
-    Q_INVOKABLE void loadChatHistory(const QString &sessionKey = QString(), int limit = 200);
+    Q_INVOKABLE void loadChatHistory(const QString &sessionKey = QString(),
+                                     int limit = WsSession::DefaultChatHistoryLimit);
 
     /// 获取可用模型列表（发送 models.list RPC）
     Q_INVOKABLE void refreshModels();
@@ -826,7 +827,8 @@ private:
      */
     void applyAgentSwitch(const QString &agentId, bool shouldLoadHistory);
     void beginViewHistoryLoad(const QString &sessionKey, bool sessionChanged);
-    QString requestChatHistory(const QString &sessionKey, int limit);
+    QString requestChatHistory(const QString &sessionKey,
+                               int limit = WsSession::DefaultChatHistoryLimit);
 
     /// agent 回复结束后，刷新侧栏标题 + 会话列表（异步延迟，等 transcript 落盘）
     void schedulePostStreamSidebarRefresh();
