@@ -18,7 +18,7 @@ declare const initializers: {
     JPEGLS: typeof initializeJPEGLS;
     JPEGBaseline12Bit: typeof initializeJPEGBaseline12Bit;
     JPEGLossless: typeof initializeJPEGLossless;
-    JPEGBaseline8Bit: () => Promise<void>;
+    JPEGBaseline8Bit: (decodeConfig?: import("../../types/index.js").LoaderDecodeOptions) => Promise<void>;
 };
 declare const decoders: {
     HTJ2K: typeof decodeHTJ2K;

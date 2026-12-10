@@ -1,0 +1,1 @@
+export default function isSignedPixelData(n){return(!0===n?.isSigned||1===n?.isSigned)&&1===n.componentCount}

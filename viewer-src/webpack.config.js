@@ -13,7 +13,10 @@ module.exports = (env, argv) => {
       path: path.resolve(__dirname, 'dist'),
       filename: 'bundle.[contenthash:8].js',
       clean: true,
-      publicPath: '/',
+      // 阅片台挂在 ViewerHost 的 /cornerstone3d/ 下，publicPath 写死 '/' 会让
+      // 懒加载分包跑到服务根目录、全部 404。auto 用当前 script 的地址算，目录
+      // 搬到哪里都对。
+      publicPath: 'auto',
     },
     resolve: {
       extensions: ['.js'],

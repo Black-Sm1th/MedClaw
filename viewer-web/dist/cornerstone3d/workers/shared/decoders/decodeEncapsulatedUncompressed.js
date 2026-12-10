@@ -1,0 +1,1 @@
+import decodeLittleEndian from"./decodeLittleEndian.js";import{trimToNativeFrame}from"./nativeFrameBytes.js";async function decodeEncapsulatedUncompressed(e,d){return decodeLittleEndian(e,trimToNativeFrame(e,d,"decodeEncapsulatedUncompressed"))}export default decodeEncapsulatedUncompressed;

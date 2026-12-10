@@ -9,7 +9,7 @@ import './style.css';
 // 必须在创建任何 VTK 实例之前安装（见下方 installVtkWebGlPatch）：
 // 修复 getContext()===null 时 new Proxy(null) 导致的
 // "Cannot create proxy with a non-object as target or handler"
-import { installVtkWebGlPatch } from './vtk-webgl-patch.js';
+import { installVtkWebGlPatch, installTinyCanvasWebGlGuard } from './vtk-webgl-patch.js';
 import {
   init as csInit,
   RenderingEngine,
@@ -58,6 +58,12 @@ import { createMaskSurfaceLayer } from './mask-surface.js';
 // 在 volume 创建后按需读取，避免排序阶段占满主线程。
 
 installVtkWebGlPatch();
+// vtk/Cornerstone 在创建体纹理时会用 4×4、4×1 的小 canvas 另开 WebGL2 上下文
+// 探测纹素格式，探完再 loseContext。Intel 核显上 lose 任意 context 会把整块
+// GPU 重置，正在用的 MPR/3D 上下文随之丢失（日志里的
+// "CONTEXT_LOST_WEBGL: loseContext: context lost" 就是它）。正式视口建好后
+// 直接拒绝这些探测 canvas 的 WebGL 请求，让探测走「不支持」分支。
+installTinyCanvasWebGlGuard();
 
 // ============================================================
 // 常量
@@ -1731,8 +1737,11 @@ function hideSingleImageSkipMessage() {
 
 async function displayStackOnAxial(imageIds, options = {}) {
   const axialEl = document.getElementById('viewport-axial');
-  if (!axialEl || !renderingEngine) {
+  if (!axialEl) {
     throw new Error('轴向视口不存在');
+  }
+  if (!renderingEngine) {
+    throw new Error(renderingEngineMissingMessage());
   }
   const planarOnly = options.planarOnly === true || (
     options.planarOnly !== false && imageIds.length <= 1
@@ -2868,6 +2877,15 @@ function formatInitFailure(error) {
   return `初始化失败: ${msg}`;
 }
 
+// 渲染引擎没建起来时，别把内部实现细节直接甩给用户（「轴向视口不存在」看着
+// 像程序 bug）。真正原因基本都是这个进程里 WebGL 已经不可用。
+function renderingEngineMissingMessage() {
+  return (
+    '显卡 WebGL 不可用（上下文已丢失），无法创建渲染视口。' +
+    '请完全退出客户端后重新打开；若反复出现请更新显卡驱动或关闭其它占用 GPU 的程序。'
+  );
+}
+
 const MPR_VIEWPORT_IDS = [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL];
 
 function setVolume3DPendingUi(pending, labelText) {
@@ -3390,17 +3408,15 @@ function correctedNiftiImageLoader(imageId) {
 // 初始化 Cornerstone
 // ============================================================
 async function initCornerstone() {
-  // Optimistic quality defaults; actual 3D context creation determines support.
-  // A different page's WebGL success does not establish this page's capabilities.
-  gpuProfile = detectGpuProfile({
-    ok: true,
-    maxContexts: 1,
-    webgl2: true,
-    renderer: '',
-  });
+  // 以本页实测能力为准，不要乐观假设有 GPU：同一个渲染进程里只要有一个页面
+  // 丢过 WebGL 上下文，Chromium 之后对 getContext('webgl2') 直接返回 null。
+  // 若这里仍按 GPU 初始化，new RenderingEngine/enableElement 会在 vtk 内部
+  // 对 null 上下文调 blendFuncSeparate，抛 TypeError，整页只剩「初始化失败」。
+  gpuProfile = detectGpuProfile();
+  const gpuAvailable = gpuProfile.capabilities?.webgl !== false;
   // Use one shared GPU context for MPR and volume rendering.
-  useGpuRendering = true;
-  volume3DEnabled = true;
+  useGpuRendering = gpuAvailable;
+  volume3DEnabled = gpuAvailable;
   gpuProfile.webGlContextCount = 1;
   const planarBackend = useGpuRendering
     ? Enums.RenderBackends.GPU
@@ -3429,7 +3445,8 @@ async function initCornerstone() {
 
   // Run only AFTER init: this setter marks core initialized and would otherwise
   // silently skip our configuration (including the context count).
-  setUseCPURendering(false, false);
+  // 没有 WebGL 的页面必须保持 CPU 模式，否则第一次建视口就会因 null 上下文抛错。
+  setUseCPURendering(!useGpuRendering, false);
 
   // 2. 初始化 cornerstone tools
   csToolsInit();
@@ -3467,6 +3484,9 @@ async function initCornerstone() {
 
   // 5. WebGL context lost：厚层 CT 在核显上最常见的失败路径
   eventTarget.addEventListener(Enums.Events.WEBGL_CONTEXT_LOST, () => {
+    // 上下文一丢，这块 GPU 在本页就不能再用了（同进程后续页面也会拿不到
+    // WebGL）。MPR 恢复直接走 CPU，别再用 GPU 重建把上下文再弄丢一次。
+    useGpuRendering = false;
     disableVolume3D('WebGL 上下文丢失（显存可能不足）');
   });
 
@@ -3620,23 +3640,38 @@ function ensureVolume3DViewport() {
 
 function createViewports() {
   const d3El = document.getElementById('viewport-3d');
-  const backend = Enums.RenderBackends.GPU;
+  const backend = useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU;
   try {
-    setUseCPURendering(false, false);
+    setUseCPURendering(!useGpuRendering, false);
   } catch {
     /* ignore */
   }
   renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
-  renderingEngine.enableElement({
+  const axialOptions = {
     viewportId: VIEWPORT_IDS.AXIAL,
     type: Enums.ViewportType.STACK,
     element: document.getElementById('viewport-axial'),
     defaultOptions: { renderBackend: backend, background: [0, 0, 0] },
-  });
+  };
+  try {
+    renderingEngine.enableElement(axialOptions);
+  } catch (error) {
+    // 这一页拿不到 WebGL（常见于同进程别的页面刚把上下文弄丢）时退回 CPU
+    // 单层渲染，不能让 main() 整个失败——否则后续加载只剩「轴向视口不存在」。
+    if (backend !== Enums.RenderBackends.GPU || !switchToCpuRendering(error)) throw error;
+    destroyRenderingEngineQuietly();
+    renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
+    axialOptions.defaultOptions.renderBackend = Enums.RenderBackends.CPU;
+    renderingEngine.enableElement(axialOptions);
+    setVolume3DPendingUi(false, '3D 渲染（无 WebGL，不可用）');
+  }
   if (d3El) {
     const label = d3El.parentElement?.querySelector?.('.viewport-label');
     if (label) label.textContent = '3D 渲染（点击后加载）';
   }
+  // 告诉 vtk-webgl-patch：正式视口已经起来了，别再给探测用的小 canvas 开
+  // WebGL（见文件顶部 installTinyCanvasWebGlGuard 的说明）。
+  window.__cs3dHasLiveViewport = true;
   console.log('视图创建完成', {
     useGpuRendering,
     volume3DEnabled,
@@ -3706,6 +3741,10 @@ function createToolGroups(enableCrosshairs = crosshairsEnabled) {
     getReferenceLineControllable: () => true,
     getReferenceLineDraggableRotatable: () => true,
     getReferenceLineSlabThicknessControlsOn: () => false,
+    // 触屏笔记本的触控会被 matchMedia('(any-pointer:coarse)') 判成移动端，
+    // Cornerstone 随即进入 mobile 模式：手柄半径 3→9，而且三个视口所有参考线
+    // 的圆圈/矩形手柄常驻显示。桌面端要悬停才显示细手柄，这里强制关掉。
+    mobile: { enabled: false },
   });
   toolGroup2D.addTool(WindowLevelTool.toolName);
   // Generic resetViewState emits CAMERA_RESET synchronously. Crosshairs'
@@ -4783,8 +4822,10 @@ function waitForVolumeReady(volume, token, timeoutMs = 20000) {
 
 async function displayVolumeOnAxial(volumeId, options = {}) {
   const axialEl = document.getElementById('viewport-axial');
-  if (!axialEl || !renderingEngine)
+  if (!axialEl)
     throw new Error('轴向视口不存在');
+  if (!renderingEngine)
+    throw new Error(renderingEngineMissingMessage());
   const planarOnly = options.planarOnly === true;
   const volume = cache.getVolume(volumeId) || currentVolume;
   if (volume && !String(volumeId).startsWith('localVolume:')) {
