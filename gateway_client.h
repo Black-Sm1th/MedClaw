@@ -758,6 +758,10 @@ private:
     void updateChatRunningForCurrentSession();
     void beginGatewayConnection(const QString &url);
     void ensureLocalGatewayRunning(const QString &url, bool connectAfterRecovery);
+    void startLocalGatewayRecovery(const QString &url);
+    void completeLocalGatewayProbe(bool listening);
+    void logLocalGatewayEvent(const QString &url, const QString &event,
+                              const QString &details = QString()) const;
     bool isPackagedLocalGateway(const QString &url) const;
 
     /**
@@ -1221,6 +1225,8 @@ private:
     bool m_userRequestedDisconnect = false; ///< disconnectFromServer() 触发的断开，不自动重连
     bool m_skipAutoReconnectOnNextDisconnect = false; ///< connectToServer 为换新连接而 close 旧 socket
     bool m_connectFromAutoReconnect = false;          ///< 当前 connectToServer 由自动重连定时器发起
+    bool m_lastConnectUnavailable = false; ///< 本次连接被拒绝或超时，而非认证/协议错误
+    quint64 m_gatewayConnectAttempt = 0; ///< 避免旧连接的延迟错误影响新连接
     int m_autoReconnectFailureCount = 0; ///< 本轮自动重连已连续失败次数（成功或手动连接时清零）
     bool m_skillInstallBusy = false;     ///< 技能安装流程进行中
     bool m_toolInstallBusy = false;

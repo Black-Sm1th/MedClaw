@@ -93,6 +93,7 @@ unix: LIBS += -lz
 #DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000
 
 HEADERS += \
+    gateway_recovery_probe.h \
     product_config.h \
     chat_message_visibility.h \
     tool_result_status.h \

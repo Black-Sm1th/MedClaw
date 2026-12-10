@@ -12,6 +12,7 @@
  *   7. 业务方法（会话管理、历史加载、聊天发送）
  */
 #include "gateway_client.h"
+#include "gateway_recovery_probe.h"
 #include "product_config.h"
 #include "chat_message_visibility.h"
 #include <QAbstractSocket>
@@ -101,7 +102,9 @@ QString sanitizeGatewayDiagnostic(QString text)
         QRegularExpression(QString::fromLatin1(
             R"RX((?i)(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|password|secret|token)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+))RX")),
         QRegularExpression(QString::fromLatin1(
-            R"RX((?i)(--(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|authorization|password|secret|token)(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s,;]+))RX"))
+            R"RX((?i)(--(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|authorization|password|secret|token)(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s,;]+))RX")),
+        QRegularExpression(QString::fromLatin1(
+            R"RX((?i)()(?:sk-|tvly-)[A-Za-z0-9_-]{10,})RX"))
     };
     for (const QRegularExpression &pattern : redactionPatterns) {
         QRegularExpressionMatchIterator matches = pattern.globalMatch(text);
@@ -117,6 +120,26 @@ QString sanitizeGatewayDiagnostic(QString text)
             text = redacted + text.mid(offset);
     }
     return text;
+}
+
+QString gatewayEndpointForLog(const QString &url)
+{
+    const QUrl endpoint(url);
+    // Never persist URL user info, paths, query parameters or fragments.
+    return QStringLiteral("scheme=%1 host=%2 port=%3")
+        .arg(endpoint.scheme(), endpoint.host()).arg(endpoint.port(18789));
+}
+
+QString gatewayErrorCodeForLog(const QString &code)
+{
+    static const QRegularExpression safeCode(QStringLiteral("^[A-Z][A-Z0-9_]{0,63}$"));
+    return safeCode.match(code).hasMatch() ? code : QStringLiteral("<unspecified>");
+}
+
+bool shouldLogGatewayRetry(int failures)
+{
+    // Preserve the first recovery cycle, then limit indefinite reconnect noise.
+    return failures <= kLocalGatewayRecoveryFailureThreshold || failures % 10 == 0;
 }
 
 void appendGatewayRecoveryLog(const QString &logPath, const QString &event,
@@ -207,11 +230,17 @@ void logGatewayProcessStart(QProcess *process, const QString &program,
     const QString safeArguments = sanitizeGatewayDiagnostic(arguments.join(QLatin1Char(' ')));
     appendGatewayRecoveryLog(logPath, event,
         QStringLiteral("program=%1 arguments=%2 workingDirectory=%3")
-            .arg(QFileInfo(program).fileName(), safeArguments, workingDirectory));
+            .arg(program, safeArguments, workingDirectory));
+    QObject::connect(process, &QProcess::started, process,
+        [process, logPath, event]() {
+            appendGatewayRecoveryLog(logPath, event + QStringLiteral(".process-started"),
+                QStringLiteral("pid=%1").arg(process->processId()));
+        });
     QObject::connect(process, &QProcess::errorOccurred, process,
-        [logPath, event](QProcess::ProcessError error) {
+        [process, logPath, event](QProcess::ProcessError error) {
             appendGatewayRecoveryLog(logPath, event + QStringLiteral(".process-error"),
-                QStringLiteral("error=%1").arg(static_cast<int>(error)));
+                QStringLiteral("error=%1 detail=%2")
+                    .arg(static_cast<int>(error)).arg(process->errorString()));
         });
     QObject::connect(process,
         QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), process,
@@ -317,6 +346,27 @@ bool isLocalTcpPortListening(int port)
     if (connected)
         socket.abort();
     return connected;
+}
+
+QHostAddress gatewayLoopbackAddress(const QString &url)
+{
+    return QUrl(url).host().compare(QStringLiteral("::1"), Qt::CaseInsensitive) == 0
+        ? QHostAddress(QHostAddress::LocalHostIPv6)
+        : QHostAddress(QHostAddress::LocalHost);
+}
+
+QString systemWindowsPowerShellPath()
+{
+#ifdef Q_OS_WIN
+    wchar_t systemDirectory[MAX_PATH] = {};
+    const UINT length = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return {};
+    return QDir(QString::fromWCharArray(systemDirectory)).absoluteFilePath(
+        QStringLiteral("WindowsPowerShell/v1.0/powershell.exe"));
+#else
+    return {};
+#endif
 }
 
 void *requestElevatedGatewayServiceRestart(const QString &logFile, QString *error)
@@ -5774,6 +5824,19 @@ bool GatewayClient::isPackagedLocalGateway(const QString &url) const
 #endif
 }
 
+void GatewayClient::logLocalGatewayEvent(const QString &url, const QString &event,
+                                         const QString &details) const
+{
+    if (!isPackagedLocalGateway(url))
+        return;
+    const QString logPath = QDir(defaultOpenClawStateDir())
+        .absoluteFilePath(QStringLiteral("logs/manual-start.log"));
+    appendGatewayRecoveryLog(logPath, event,
+        QStringLiteral("pid=%1 %2 %3")
+            .arg(QCoreApplication::applicationPid())
+            .arg(gatewayEndpointForLog(url), details));
+}
+
 void GatewayClient::openGatewayRecoveryLogDirectory()
 {
     const QString logDir = QDir(defaultOpenClawStateDir()).absoluteFilePath(
@@ -5784,6 +5847,10 @@ void GatewayClient::openGatewayRecoveryLogDirectory()
 
 void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAfterRecovery)
 {
+    logLocalGatewayEvent(url, QStringLiteral("recovery.request"),
+        QStringLiteral("connectAfter=%1 recoveryInProgress=%2 authenticated=%3 failures=%4")
+            .arg(connectAfterRecovery).arg(m_gatewayRecoveryInProgress)
+            .arg(m_localGatewayAvailable).arg(m_autoReconnectFailureCount));
     if (!isPackagedLocalGateway(url) || m_localGatewayAvailable) {
         if (connectAfterRecovery)
             beginGatewayConnection(url);
@@ -5797,6 +5864,55 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
     m_gatewayRecoveryInProgress = true;
     m_gatewayRecoveryOutput.clear();
 
+    // Startup also calls this before login. Avoid invoking PowerShell at all
+    // when a listener is already present; login will still perform the actual
+    // WebSocket handshake and authentication.
+    const int port = QUrl(url).port(18789);
+    QElapsedTimer probeElapsed;
+    probeElapsed.start();
+    logLocalGatewayEvent(url, QStringLiteral("recovery.probe-start"),
+        QStringLiteral("timeoutMs=800"));
+    probeLocalGatewayPort(this, gatewayLoopbackAddress(url), static_cast<quint16>(port),
+        [this, url, probeElapsed](bool listening) {
+            logLocalGatewayEvent(url, QStringLiteral("recovery.probe-result"),
+                QStringLiteral("listening=%1 elapsedMs=%2")
+                    .arg(listening).arg(probeElapsed.elapsed()));
+            if (listening) {
+                completeLocalGatewayProbe(true);
+                return;
+            }
+            startLocalGatewayRecovery(url);
+        });
+}
+
+void GatewayClient::completeLocalGatewayProbe(bool listening)
+{
+    const QString pendingUrl = m_pendingGatewayConnectUrl;
+    const bool shouldConnect = listening && m_connectAfterGatewayRecovery
+        && !m_userRequestedDisconnect && !pendingUrl.isEmpty();
+    logLocalGatewayEvent(pendingUrl, QStringLiteral("recovery.completed"),
+        QStringLiteral("listening=%1 connectPending=%2 cancelled=%3 failures=%4")
+            .arg(listening).arg(shouldConnect).arg(m_userRequestedDisconnect)
+            .arg(m_autoReconnectFailureCount));
+    m_pendingGatewayConnectUrl.clear();
+    m_connectAfterGatewayRecovery = false;
+    m_gatewayRecoveryInProgress = false;
+
+    if (!shouldConnect)
+        return;
+    // An open port can belong to another application or a Gateway whose
+    // WebSocket handshake is failing. Keep the existing exponential backoff
+    // instead of spinning or restarting a service because TCP is open.
+    if (m_autoReconnectFailureCount >= kLocalGatewayRecoveryFailureThreshold) {
+        const int backoffStep = std::min(m_autoReconnectFailureCount - 1, 7);
+        scheduleAutoReconnectConnect(pendingUrl, std::min(500 << backoffStep, 60000));
+    } else {
+        beginGatewayConnection(pendingUrl);
+    }
+}
+
+void GatewayClient::startLocalGatewayRecovery(const QString &url)
+{
     const QDir installRoot = applicationInstallRoot();
     const QString script = installRoot.absoluteFilePath(
         QStringLiteral("tools/start-backend.ps1"));
@@ -5808,8 +5924,8 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
         QStringLiteral("manual-start.log"));
     QDir().mkpath(recoveryLogDir);
     appendGatewayRecoveryLog(recoveryLog, QStringLiteral("recovery.begin"),
-        QStringLiteral("url=%1 port=%2 installRoot=%3 stateDir=%4 service={\n%5\n} runtimeLogs={\n%6\n}")
-            .arg(url)
+        QStringLiteral("%1 port=%2 installRoot=%3 stateDir=%4 service={\n%5\n} runtimeLogs={\n%6\n}")
+            .arg(gatewayEndpointForLog(url))
             .arg(port)
             .arg(installRoot.absolutePath(), stateDir,
                  gatewayServiceSnapshot(), gatewayRuntimeLogInventory(stateDir)));
@@ -5820,7 +5936,13 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
     configureBackgroundProcess(proc);
     proc->setProcessChannelMode(QProcess::MergedChannels);
     proc->setWorkingDirectory(installRoot.absolutePath());
-    proc->setProgram(QStringLiteral("powershell.exe"));
+    const QString powerShellPath = systemWindowsPowerShellPath();
+    proc->setProgram(powerShellPath);
+    logLocalGatewayEvent(url, QStringLiteral("recovery.preflight"),
+        QStringLiteral("powershell=%1 powershellExists=%2 script=%3 scriptExists=%4 workingDir=%5 workingDirExists=%6")
+            .arg(powerShellPath).arg(QFileInfo(powerShellPath).isFile())
+            .arg(script).arg(QFileInfo(script).isFile())
+            .arg(installRoot.absolutePath()).arg(installRoot.exists()));
     const QStringList recoveryArguments{
         QStringLiteral("-NoLogo"), QStringLiteral("-NoProfile"),
         QStringLiteral("-NonInteractive"), QStringLiteral("-ExecutionPolicy"),
@@ -5840,41 +5962,61 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
             m_gatewayRecoveryOutput = m_gatewayRecoveryOutput.right(maxDiagnosticBytes);
     });
 
-    const auto reportFailure = [this, proc, stateDir, recoveryLog,
+    const auto reportFailure = [this, proc, url, port, stateDir, recoveryLog,
                                 recoveryElapsed](const QString &reason) {
         if (proc->property("gatewayRecoveryHandled").toBool())
             return;
         proc->setProperty("gatewayRecoveryHandled", true);
-        m_gatewayRecoveryOutput.append(proc->readAllStandardOutput());
-        m_gatewayRecoveryInProgress = false;
-        m_localGatewayAvailable = false;
-        m_connectAfterGatewayRecovery = false;
-        const QString logDir = QDir(stateDir).absoluteFilePath(QStringLiteral("logs"));
-        appendGatewayRecoveryLog(recoveryLog, QStringLiteral("recovery.failed"),
-            QStringLiteral("elapsedMs=%1 reason=%2 service={\n%3\n} runtimeLogs={\n%4\n} diagnosticTails={\n%5\n}")
-                .arg(recoveryElapsed.elapsed())
-                .arg(reason, gatewayServiceSnapshot(),
-                     gatewayRuntimeLogInventory(stateDir),
-                     gatewayRuntimeLogTails(stateDir)));
-        QString diagnostic = QString::fromUtf8(m_gatewayRecoveryOutput).trimmed();
-        if (diagnostic.size() > 1800)
-            diagnostic = diagnostic.right(1800);
-        const QString message = QStringLiteral(
-            "本机 Gateway 服务启动失败。软件已经尝试自动启动或恢复服务，但服务仍不可用。"
-            "\n\n错误：%1"
-            "\n\n日志目录：%2"
-            "\n\n请先查看日志；如果服务或运行文件缺失、损坏，请重新安装 Aether study。")
-            .arg(diagnostic.isEmpty() ? reason : diagnostic,
-                 QDir::toNativeSeparators(logDir));
-        emit gatewayRecoveryFailed(message, logDir);
-        emit errorOccurred(message);
-        proc->deleteLater();
+        if (proc->isOpen())
+            m_gatewayRecoveryOutput.append(proc->readAllStandardOutput());
+        // A service may have finished starting while PowerShell was launched or
+        // failed. Recheck asynchronously before declaring a Gateway failure.
+        probeLocalGatewayPort(this, gatewayLoopbackAddress(url), static_cast<quint16>(port),
+            [this, proc, stateDir, recoveryLog, recoveryElapsed, reason](bool listening) {
+                if (listening) {
+                    appendGatewayRecoveryLog(recoveryLog,
+                        QStringLiteral("recovery.failed-but-port-listening"), reason);
+                    proc->deleteLater();
+                    completeLocalGatewayProbe(true);
+                    return;
+                }
+                m_gatewayRecoveryInProgress = false;
+                m_localGatewayAvailable = false;
+                m_connectAfterGatewayRecovery = false;
+                m_pendingGatewayConnectUrl.clear();
+                const QString logDir = QDir(stateDir).absoluteFilePath(QStringLiteral("logs"));
+                appendGatewayRecoveryLog(recoveryLog, QStringLiteral("recovery.failed"),
+                    QStringLiteral("elapsedMs=%1 reason=%2 service={\n%3\n} runtimeLogs={\n%4\n} diagnosticTails={\n%5\n}")
+                        .arg(recoveryElapsed.elapsed())
+                        .arg(reason, gatewayServiceSnapshot(),
+                             gatewayRuntimeLogInventory(stateDir),
+                             gatewayRuntimeLogTails(stateDir)));
+                QString diagnostic = sanitizeGatewayDiagnostic(
+                    QString::fromUtf8(m_gatewayRecoveryOutput)).trimmed();
+                if (diagnostic.size() > 1800)
+                    diagnostic = diagnostic.right(1800);
+                const QString safeReason = sanitizeGatewayDiagnostic(reason);
+                if (!diagnostic.isEmpty())
+                    diagnostic = safeReason + QLatin1Char('\n') + diagnostic;
+                else
+                    diagnostic = safeReason;
+                const QString message = QStringLiteral(
+                    "本机 Gateway 服务启动失败。软件已经尝试自动启动或恢复服务，但服务仍不可用。"
+                    "\n\n错误：%1"
+                    "\n\n日志目录：%2"
+                    "\n\n请先查看日志；如果服务或运行文件缺失、损坏，请重新安装 Aether study。")
+                    .arg(diagnostic, QDir::toNativeSeparators(logDir));
+                emit gatewayRecoveryFailed(message, logDir);
+                emit errorOccurred(message);
+                proc->deleteLater();
+            });
     };
 
     connect(proc, &QProcess::errorOccurred, this,
-            [reportFailure](QProcess::ProcessError error) {
+            [proc, reportFailure](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart)
-            reportFailure(QStringLiteral("无法启动 Gateway 恢复脚本。"));
+            reportFailure(QStringLiteral("无法启动 Gateway 恢复脚本：%1")
+                              .arg(proc->errorString()));
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, proc, reportFailure, port, stateDir, recoveryLog, recoveryLogDir,
@@ -5973,18 +6115,14 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
                                  success ? QString() : gatewayRuntimeLogTails(stateDir)));
 
                     if (success) {
-                        m_localGatewayAvailable = true;
-                        const QString pendingUrl = m_pendingGatewayConnectUrl;
-                        const bool shouldConnect = m_connectAfterGatewayRecovery;
-                        m_pendingGatewayConnectUrl.clear();
-                        m_connectAfterGatewayRecovery = false;
-                        if (shouldConnect && !pendingUrl.isEmpty())
-                            beginGatewayConnection(pendingUrl);
+                        m_autoReconnectFailureCount = 0;
+                        completeLocalGatewayProbe(true);
                         return;
                     }
 
                     m_localGatewayAvailable = false;
                     m_connectAfterGatewayRecovery = false;
+                    m_pendingGatewayConnectUrl.clear();
                     QString diagnostic = initialDiagnostic;
                     QFile logFile(QDir(stateDir).absoluteFilePath(
                         QStringLiteral("logs/manual-start.log")));
@@ -6069,10 +6207,13 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
             return;
         }
 
+        if (!portListeningAfterScript) {
+            reportFailure(QStringLiteral("恢复脚本已退出，但 Gateway 端口 %1 未监听。")
+                              .arg(port));
+            return;
+        }
         proc->setProperty("gatewayRecoveryHandled", true);
         proc->deleteLater();
-        m_gatewayRecoveryInProgress = false;
-        m_localGatewayAvailable = true;
         appendGatewayRecoveryLog(recoveryLog, QStringLiteral("recovery.succeeded"),
             QStringLiteral("elapsedMs=%1 port=%2 listening=%3 service={\n%4\n}")
                 .arg(recoveryElapsed.elapsed())
@@ -6080,14 +6221,18 @@ void GatewayClient::ensureLocalGatewayRunning(const QString &url, bool connectAf
                 .arg(portListeningAfterScript ? QStringLiteral("true")
                                               : QStringLiteral("false"))
                 .arg(gatewayServiceSnapshot()));
-        const QString pendingUrl = m_pendingGatewayConnectUrl;
-        const bool shouldConnect = m_connectAfterGatewayRecovery;
-        m_pendingGatewayConnectUrl.clear();
-        m_connectAfterGatewayRecovery = false;
-        if (shouldConnect && !pendingUrl.isEmpty())
-            beginGatewayConnection(pendingUrl);
+        m_autoReconnectFailureCount = 0;
+        completeLocalGatewayProbe(true);
     });
-    logGatewayProcessStart(proc, QStringLiteral("powershell.exe"), recoveryArguments,
+    if (powerShellPath.isEmpty() || !QFileInfo(powerShellPath).isFile()) {
+        reportFailure(QStringLiteral("未找到 Windows PowerShell：%1").arg(powerShellPath));
+        return;
+    }
+    if (!QFileInfo(script).isFile()) {
+        reportFailure(QStringLiteral("Gateway 恢复脚本不存在：%1").arg(script));
+        return;
+    }
+    logGatewayProcessStart(proc, powerShellPath, recoveryArguments,
                            installRoot.absolutePath(), recoveryLog,
                            QStringLiteral("recovery.script"));
 }
@@ -6099,19 +6244,35 @@ void GatewayClient::ensureLocalGatewayService(const QString &url)
 
 void GatewayClient::connectToServer(const QString &url)
 {
-    if (isPackagedLocalGateway(url) && !m_localGatewayAvailable) {
-        m_userRequestedDisconnect = false;
-        ensureLocalGatewayRunning(url, true);
+    m_userRequestedDisconnect = false;
+    m_autoReconnectFailureCount = 0;
+    logLocalGatewayEvent(url, QStringLiteral("connection.request"),
+        QStringLiteral("recoveryInProgress=%1").arg(m_gatewayRecoveryInProgress));
+    if (isPackagedLocalGateway(url) && m_gatewayRecoveryInProgress) {
+        // Startup protection is already probing or starting the local service.
+        // Join that operation rather than launching a second recovery.
+        m_pendingGatewayConnectUrl = url;
+        m_connectAfterGatewayRecovery = true;
         return;
     }
+    m_pendingGatewayConnectUrl.clear();
+    m_connectAfterGatewayRecovery = false;
     beginGatewayConnection(url);
 }
 
 void GatewayClient::beginGatewayConnection(const QString &url)
 {
+    ++m_gatewayConnectAttempt;
+    m_lastConnectUnavailable = false;
     const bool fromAuto = m_connectFromAutoReconnect;
     m_connectFromAutoReconnect = false;
     const QUrl targetUrl(url);
+    if (shouldLogGatewayRetry(m_autoReconnectFailureCount)) {
+        logLocalGatewayEvent(url, QStringLiteral("connection.attempt"),
+            QStringLiteral("attempt=%1 automatic=%2 failures=%3 previousState=%4")
+                .arg(m_gatewayConnectAttempt).arg(fromAuto)
+                .arg(m_autoReconnectFailureCount).arg(static_cast<int>(m_state)));
+    }
     qInfo().noquote() << "[KB-INIT][Gateway] websocket connect attempt"
                       << "host=" << targetUrl.host()
                       << "port=" << targetUrl.port(-1)
@@ -6178,7 +6339,7 @@ void GatewayClient::beginGatewayConnection(const QString &url)
 
     qDebug() << "[Gateway][TRACE][OPEN]"
              << "socket=" << reinterpret_cast<quintptr>(m_socket)
-             << "url=" << url
+             << "endpoint=" << gatewayEndpointForLog(url)
              << "origin=" << origin
              << "pendingBeforeOpen=" << m_pendingRequests.size();
     m_socket->open(request);
@@ -6194,6 +6355,8 @@ void GatewayClient::beginGatewayConnection(const QString &url)
 void GatewayClient::disconnectFromServer()
 {
     m_userRequestedDisconnect = true;
+    m_pendingGatewayConnectUrl.clear();
+    m_connectAfterGatewayRecovery = false;
     m_autoReconnectFailureCount = 0;
     m_pendingReconnectDelayMs = 0;
     m_toolResultRefreshTimer.stop();
@@ -6288,13 +6451,15 @@ void GatewayClient::skipQuestion(const QString &toolCallId)
  */
 void GatewayClient::onConnected()
 {
+    if (shouldLogGatewayRetry(m_autoReconnectFailureCount)) {
+        logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.transport-connected"),
+            QStringLiteral("attempt=%1").arg(m_gatewayConnectAttempt));
+    }
     qInfo().noquote() << "[KB-INIT][Gateway] websocket transport connected; waiting for protocol handshake";
     qDebug() << "[Gateway][TRACE][CONNECTED]"
              << "socket=" << reinterpret_cast<quintptr>(m_socket)
              << "pending=" << m_pendingRequests.size();
     setState(Handshaking);
-    if (isPackagedLocalGateway(m_lastConnectedWsUrl))
-        m_localGatewayAvailable = true;
 }
 
 /**
@@ -6326,6 +6491,20 @@ void GatewayClient::onDisconnected()
              << "socket=" << reinterpret_cast<quintptr>(m_socket)
              << "pendingBeforeClear=" << m_pendingRequests.size();
     const ConnectionState prevState = m_state;
+    // On Windows QWebSocket can emit disconnected before errorOccurred. Its
+    // error property is already set in that case, so do not rely solely on
+    // onSocketError having run first.
+    const QAbstractSocket::SocketError lastSocketError = m_socket->error();
+    const bool connectionUnavailable = m_lastConnectUnavailable
+        || lastSocketError == QAbstractSocket::ConnectionRefusedError
+        || lastSocketError == QAbstractSocket::SocketTimeoutError;
+    if (shouldLogGatewayRetry(m_autoReconnectFailureCount)) {
+        logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.disconnected"),
+            QStringLiteral("attempt=%1 previousState=%2 socketError=%3 unavailable=%4 requested=%5 message=%6")
+                .arg(m_gatewayConnectAttempt).arg(static_cast<int>(prevState))
+                .arg(static_cast<int>(lastSocketError)).arg(connectionUnavailable)
+                .arg(m_userRequestedDisconnect).arg(m_socket->errorString()));
+    }
     m_visibleHistoryRefreshTimer.stop();
     m_visibleHistoryRefreshReqSessions.clear();
     m_toolResultRefreshReqSessions.clear();
@@ -6425,7 +6604,7 @@ void GatewayClient::onDisconnected()
         m_pendingReconnectDelayMs = 0;
         pendingDelayed = true;
         qDebug().noquote() << "[Gateway] auto-reconnect (post shutdown delay) scheduled in"
-                           << delayMs << "ms" << url;
+                           << delayMs << "ms" << gatewayEndpointForLog(url);
     }
 
     if (prevState == Connected || pendingDelayed) {
@@ -6433,6 +6612,8 @@ void GatewayClient::onDisconnected()
         if (!pendingDelayed)
             delayMs = isPackagedLocalGateway(url)
                 ? kLocalGatewayRestartGraceMs : 0;
+        logLocalGatewayEvent(url, QStringLiteral("connection.retry-scheduled"),
+            QStringLiteral("delayMs=%1 failures=%2").arg(delayMs).arg(m_autoReconnectFailureCount));
         scheduleAutoReconnectConnect(url, delayMs);
         return;
     }
@@ -6440,12 +6621,16 @@ void GatewayClient::onDisconnected()
     if (prevState == Connecting || prevState == Handshaking) {
         if (m_autoReconnectFailureCount < std::numeric_limits<int>::max())
             m_autoReconnectFailureCount += 1;
-        if (isPackagedLocalGateway(url)
+        if (prevState == Connecting && connectionUnavailable
+            && isPackagedLocalGateway(url)
             && m_autoReconnectFailureCount >= kLocalGatewayRecoveryFailureThreshold) {
             qWarning().noquote()
                 << "[Gateway] local reconnect grace period exhausted after"
                 << m_autoReconnectFailureCount
                 << "failures; attempting Windows service recovery";
+            logLocalGatewayEvent(url, QStringLiteral("connection.recovery-requested"),
+                QStringLiteral("failures=%1 socketError=%2")
+                    .arg(m_autoReconnectFailureCount).arg(static_cast<int>(lastSocketError)));
             ensureLocalGatewayRunning(url, true);
             return;
         }
@@ -6453,7 +6638,12 @@ void GatewayClient::onDisconnected()
         const int retryDelayMs = std::min(500 << backoffStep, 60000);
         qDebug().noquote() << "[Gateway] auto-reconnect retry in"
                            << retryDelayMs << "ms (failure"
-                           << m_autoReconnectFailureCount << ")" << url;
+                           << m_autoReconnectFailureCount << ")" << gatewayEndpointForLog(url);
+        if (shouldLogGatewayRetry(m_autoReconnectFailureCount)) {
+            logLocalGatewayEvent(url, QStringLiteral("connection.retry-scheduled"),
+                QStringLiteral("delayMs=%1 failures=%2")
+                    .arg(retryDelayMs).arg(m_autoReconnectFailureCount));
+        }
         scheduleAutoReconnectConnect(url, retryDelayMs);
         return;
     }
@@ -6475,7 +6665,15 @@ void GatewayClient::onDisconnected()
  */
 void GatewayClient::onSocketError(QAbstractSocket::SocketError error)
 {
-    Q_UNUSED(error)
+    m_lastConnectUnavailable = error == QAbstractSocket::ConnectionRefusedError
+        || error == QAbstractSocket::SocketTimeoutError;
+    if (shouldLogGatewayRetry(m_autoReconnectFailureCount)) {
+        logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.socket-error"),
+            QStringLiteral("attempt=%1 state=%2 error=%3 unavailable=%4 message=%5")
+                .arg(m_gatewayConnectAttempt).arg(static_cast<int>(m_state))
+                .arg(static_cast<int>(error)).arg(m_lastConnectUnavailable)
+                .arg(m_socket->errorString()));
+    }
     qWarning() << "[Gateway][TRACE][SOCKET_ERROR]"
                << "socket=" << reinterpret_cast<quintptr>(m_socket)
                << "pending=" << m_pendingRequests.size()
@@ -6486,6 +6684,15 @@ void GatewayClient::onSocketError(QAbstractSocket::SocketError error)
     // 少数情况下仅 error 不触发 disconnected，强制 abort 以统一进入 onDisconnected。
     if (m_socket->state() != QAbstractSocket::UnconnectedState)
         m_socket->abort();
+    // Some Qt/Windows connection failures emit errorOccurred without a
+    // disconnected signal. Ensure they still enter the existing retry path.
+    const quint64 attempt = m_gatewayConnectAttempt;
+    QTimer::singleShot(0, this, [this, attempt]() {
+        if (m_gatewayConnectAttempt == attempt && m_state != Disconnected
+            && m_socket->state() == QAbstractSocket::UnconnectedState) {
+            onDisconnected();
+        }
+    });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -6524,11 +6731,9 @@ void GatewayClient::sendConnectRequest()
     request[QStringLiteral("method")] = QStringLiteral("connect");
     request[QStringLiteral("params")] = params;
 
-    // 为了调试方便，使用缩进格式打印
-    const QByteArray debugJson =
-        QJsonDocument(request).toJson(QJsonDocument::Indented);
-    qDebug().noquote() << "=== 发送握手请求 (CONNECT) ===";
-    qDebug().noquote() << QString::fromUtf8(debugJson);
+    // The request contains an authentication token and a device signature.
+    // Log the phase, never the raw handshake payload.
+    qDebug() << "[Gateway] sending CONNECT handshake";
 
     // 发送时使用压缩格式以节省带宽
     const QByteArray json =
@@ -6554,7 +6759,7 @@ void GatewayClient::onTextMessageReceived(const QString &message)
 
     qDebug() << "=== 收到文本消息 ===";
     qDebug() << "长度 (字符数):" << message.length();
-    qDebug() << "前 200 字符预览:" << message.left(20000);
+    qDebug() << "前 200 字符预览:" << sanitizeGatewayDiagnostic(message.left(20000));
     // ── 1. JSON 解析 ──
     QJsonParseError err;
      const QJsonDocument doc =
@@ -6671,6 +6876,8 @@ void GatewayClient::handleEvent(const QJsonObject &msg)
 
     // ── ① connect.challenge：握手阶段 ──
     if (event == QLatin1String("connect.challenge")) {
+        logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.challenge-received"),
+            QStringLiteral("attempt=%1").arg(m_gatewayConnectAttempt));
         m_challengeNonce = payload.value(QStringLiteral("nonce")).toString();
         qInfo() << "[KB-INIT][Gateway] protocol challenge received; sending connect request";
         sendConnectRequest();
@@ -7287,6 +7494,10 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
             const bool authenticationFailure = authRateLimited
                 || errorCode.startsWith(QLatin1String("AUTH_"))
                 || errMsg.contains(QLatin1String("unauthorized"), Qt::CaseInsensitive);
+            logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.handshake-rejected"),
+                QStringLiteral("attempt=%1 code=%2 authenticationFailure=%3 rateLimited=%4")
+                    .arg(m_gatewayConnectAttempt).arg(gatewayErrorCodeForLog(errorCode))
+                    .arg(authenticationFailure).arg(authRateLimited));
 
             if (authRateLimited) {
                 int retryDelayMs = details.value(QStringLiteral("retryAfterMs")).toInt();
@@ -7311,8 +7522,8 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
                 m_userRequestedDisconnect = true;
                 qWarning() << "[Gateway] authentication failed; auto-reconnect paused";
             }
-            qWarning().noquote() << "[KB-INIT][Gateway] protocol handshake rejected:" << errMsg;
-            qWarning() << "[Gateway] connect failed:" << errMsg;
+            qWarning().noquote() << "[KB-INIT][Gateway] protocol handshake rejected:" << sanitizeGatewayDiagnostic(errMsg);
+            qWarning() << "[Gateway] connect failed:" << sanitizeGatewayDiagnostic(errMsg);
             emit errorOccurred(errMsg);
             m_socket->abort();
             return;
@@ -7320,7 +7531,11 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         // 握手成功：切换到 Connected，自动加载所有初始数据
         qInfo() << "[KB-INIT][Gateway] protocol handshake complete";
         qDebug() << "[Gateway] handshake complete!";
+        logLocalGatewayEvent(m_lastConnectedWsUrl, QStringLiteral("connection.handshake-succeeded"),
+            QStringLiteral("attempt=%1").arg(m_gatewayConnectAttempt));
         m_autoReconnectFailureCount = 0;
+        if (isPackagedLocalGateway(m_lastConnectedWsUrl))
+            m_localGatewayAvailable = true;
         setState(Connected);
         if (m_skillInstallBusy) {
             m_skillInstallBusy = false;

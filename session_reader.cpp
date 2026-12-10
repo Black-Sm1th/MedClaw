@@ -16,28 +16,6 @@
 #include <QRegularExpression>
 #include <algorithm>
 
-namespace {
-
-QString userVisibleText(const QString &text)
-{
-    const QString marker = QStringLiteral("\n用户任务：\n");
-    const int markerIndex = text.indexOf(marker);
-    if (markerIndex < 0)
-        return text;
-
-    const QString prefix = text.left(markerIndex);
-    const bool isInjectedPrompt = prefix.contains(
-                                      QStringLiteral("本任务的工作目录（也是输出文件目录）："))
-                                  || prefix.startsWith(
-                                      QStringLiteral("你是这个协作任务的主控 agent。"));
-    if (!isInjectedPrompt)
-        return text;
-
-    return text.mid(markerIndex + marker.length()).trimmed();
-}
-
-} // namespace
-
 // ═══════════════════════════════════════════════════════════════════════
 //  构造
 // ═══════════════════════════════════════════════════════════════════════
@@ -124,15 +102,18 @@ QVariantMap SessionReader::quickParseSummary(const QString &filePath)
                         const QJsonObject co = cv.toObject();
                         if (co.value(QStringLiteral("type")).toString() == QLatin1String("text")) {
                             QString t = co.value(QStringLiteral("text")).toString();
-                            // 清理时间戳前缀
-                            int bracket = t.indexOf(QLatin1Char(']'));
-                            if (bracket >= 0 && bracket < 40 && t.contains(QStringLiteral("GMT")))
-                                t = t.mid(bracket + 1).trimmed();
                             // 清理 [message_id: ...]
                             int msgIdIdx = t.indexOf(QStringLiteral("\n[message_id:"));
                             if (msgIdIdx >= 0)
                                 t = t.left(msgIdIdx).trimmed();
-                            t = userVisibleText(t);
+                            t = ChatMessageVisibility::userVisibleText(t);
+                            // 清理时间戳前缀
+                            const int bracket = t.indexOf(QLatin1Char(']'));
+                            if (t.startsWith(QLatin1Char('[')) && bracket >= 0 && bracket < 40
+                                && t.contains(QStringLiteral("GMT")))
+                                t = t.mid(bracket + 1).trimmed();
+                            if (t.isEmpty())
+                                continue;
                             firstUserMsg = t;
                             break;
                         }
@@ -396,7 +377,7 @@ QVariantList SessionReader::readSessionMessages(const QString &filePath)
                 if (role == QLatin1String("user")) {
                     const QRegularExpression tsRegex(QStringLiteral("^\\[.*?GMT[+-]\\d+\\]\\s*"));
                     t.replace(tsRegex, QString());
-                    t = userVisibleText(t);
+                    t = ChatMessageVisibility::userVisibleText(t);
                 }
 
                 if (t.isEmpty())
@@ -621,7 +602,7 @@ QVariantList SessionReader::parseResponseFile(const QString &filePath)
                             t = t.mid(rb + 2);
                     }
                     if (role == QLatin1String("user"))
-                        t = userVisibleText(t);
+                        t = ChatMessageVisibility::userVisibleText(t);
                     // 跳过 /new /reset 系统指令
                     if (role == QLatin1String("user")
                         && t.startsWith(QLatin1String("A new session was started")))
@@ -659,7 +640,7 @@ QVariantList SessionReader::parseResponseFile(const QString &filePath)
         } else {
             QString t = contentVal.toString();
             if (role == QLatin1String("user"))
-                t = userVisibleText(t);
+                t = ChatMessageVisibility::userVisibleText(t);
             if (t.isEmpty())
                 continue;
 
