@@ -287,6 +287,7 @@
   var roots = [];
   var pinBottomUntil = 0;    // 这个时间点之前一直把列表钉在底部（刚追加完）
   var hostMode = false;
+  var treeRevision;
   var nextListId = 1;
   var pendingList = new Map();   // id -> node（等待宿主返回这一块）
   var pendingFile = new Map();   // id -> node（等待宿主返回文本预览）
@@ -480,7 +481,7 @@
         || thumbFailed.has(node.path) || !wantsThumb(node))
       return;
     thumbBusy.add(node.path);
-    var id = String(nextThumbId++);
+    var id = (treeRevision === undefined ? '' : 'tree-' + treeRevision + '-') + nextThumbId++;
     thumbAsked.set(id, node.path);
     post({ type: 'thumb', id: id, path: node.path });
   }
@@ -867,7 +868,16 @@
 
   /// 宿主重新下发根目录时不要把用户已勾选的项清掉：
   /// 重新挂载前记下勾选，挂完把仍然存在的恢复回去。
-  function setHostPaths(items) {
+  function setHostPaths(items, revision) {
+    if (revision !== treeRevision) {
+      treeRevision = revision;
+      thumbAsked.clear();
+      thumbBusy.clear();
+      thumbCache.clear();
+      thumbFailed.clear();
+      setHostPathsInner(items);
+      return;
+    }
     // 纯追加（老根都还在、顺序一致，只是末尾多了几个）：增量挂上去就行，
     // 不要把整棵树重挂一遍——那样之前展开的目录会全部收起来、重新读磁盘。
     var oldPaths = roots.map(function (r) { return String(r.path || ''); });
@@ -1214,6 +1224,7 @@
   });
 
   function post(payload) {
+    payload.treeRevision = treeRevision;
     console.log('MEDCLAW_TREE:' + JSON.stringify(payload));
   }
 

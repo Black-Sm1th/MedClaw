@@ -106,13 +106,10 @@ const sidebarSwitch = new Function(extractFunction('beginSidebarSessionSwitch') 
   let sessionHistoryLoading = true;
   let sessionHistoryError = true;
   let sidebarStateSessionKey = '';
+  const submittingFirstMessage = true;
   let sessionInputFiles = [];
-  let sessionArtifacts = [];
-  let artifactHighlights = {};
-  const splitMode = true;
   const officeTabs = { count: 0 };
   function currentSidebarSessionKey() { return 'task:new'; }
-  function hideResourcePopover() {}
   beginSidebarSessionSwitch();
   return { sessionHistoryLoading, sessionHistoryError };
 `);

@@ -23,6 +23,7 @@ Rectangle {
     property real textContentHeight: 52
     property bool webReady: false
     property bool syncingFromWeb: false
+    property int draftRevision: 0
     property var pendingFiles: []
     // Files currently represented by chips in the editor. They remain local
     // references; sending uses the paths embedded in the message text.
@@ -57,6 +58,17 @@ Rectangle {
         for (var i = 0; i < args.length; i++)
             parts.push(js(args[i]))
         webView.runJavaScript("window.MedClawComposer." + method + "(" + parts.join(",") + ");")
+    }
+
+    function switchDraft(previousKey, nextKey, clearAll) {
+        ++draftRevision
+        fileTipVisible = false
+        pendingFiles = []
+        attachedFiles = []
+        syncingFromWeb = true
+        text = ""
+        syncingFromWeb = false
+        callEditor("switchDraft", [previousKey, nextKey, draftRevision, !!clearAll])
     }
 
     function insertFile(displayName, path, isFolder) {
@@ -154,7 +166,7 @@ Rectangle {
                 return
             root.webReady = true
             root.pushTheme()
-            root.callEditor("configure", [root.text, root.placeholderText, root.readOnly])
+            root.callEditor("configure", [root.text, root.placeholderText, root.readOnly, root.draftRevision])
             for (var i = 0; i < root.pendingFiles.length; i++) {
                 var file = root.pendingFiles[i]
                 root.callEditor("insertFile", [file.name, file.path, file.folder])
@@ -172,6 +184,8 @@ Rectangle {
             } catch (error) {
                 return
             }
+            if (payload.draftRevision !== root.draftRevision)
+                return
             if (payload.type === "state") {
                 root.syncingFromWeb = true
                 root.text = payload.text || ""

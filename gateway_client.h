@@ -285,7 +285,8 @@ public:
     /// 确保任务工作目录存在；空路径时使用安装目录下的按日期默认目录。
     Q_INVOKABLE QString prepareTaskWorkspace(const QString &workspace = QString());
 
-    /// Persist and restore files supplied by the user for the active task session.
+    /// The visible conversation owns its input tree, including an explicitly empty tree.
+    Q_INVOKABLE bool replaceCurrentSessionInputFiles(const QVariantList &files);
     Q_INVOKABLE void rememberCurrentSessionInputFiles(const QVariantList &files);
     Q_INVOKABLE QVariantList currentSessionInputFiles();
     void rememberInputFilesFromHistory(const QVariantList &history);
@@ -676,6 +677,7 @@ signals:
     void sessionsChanged();                                  ///< 会话列表更新
     void currentSessionChanged();                            ///< 当前活跃会话切换
     void currentTaskSessionChanged();                        ///< 当前任务主控会话切换
+    void taskSessionUserChanged();                           ///< 清理上个账号的工作区
     void currentTaskWorkspaceChanged();                      ///< 当前任务 workspace 变化
     void currentViewSessionChanged();                        ///< 当前查看会话切换
     void collaborationParticipantsChanged();                 ///< 协作参与者列表更新

@@ -1,156 +1,192 @@
-// 从 main.qml 抽出 finishSidebarSessionLoad 原样运行，验证「后台历史重载不会把正在看的
-// 文件预览重置掉」这条修复，同时确认跨会话恢复预览的原有行为还在。
+// 直接执行 main.qml 中的工作区逻辑，模拟会话切换、首条消息和后台重载。
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-
+const vm = require('node:vm');
 const qml = fs.readFileSync(path.resolve(__dirname, '../main.qml'), 'utf8').replace(/\r\n/g, '\n');
 
 function extract(name) {
-  const start = qml.indexOf(`                function ${name}(`);
-  if (start < 0) throw new Error(`function ${name} not found`);
-  const rest = qml.slice(start);
-  const end = rest.indexOf('\n                }\n');
-  if (end < 0) throw new Error(`end of ${name} not found`);
-  return rest.slice(0, end + '\n                }'.length);
+  const start = qml.indexOf('                function ' + name + '(');
+  const end = qml.indexOf('\n                }\n', start);
+  assert.ok(start >= 0 && end > start, 'missing QML function ' + name);
+  return qml.slice(start, end + '\n                }'.length);
 }
 
-const body = extract('finishSidebarSessionLoad');
+const code = [
+  'currentSidebarSessionKey', 'beginSidebarSessionSwitch', 'finishSidebarSessionLoad',
+  'setSessionInputs', 'restoreSessionInputs', 'appendSessionInputs', 'removeSplitRoot',
+  'enterSplitWorkspace', 'exitSplit', 'ensureWorkspace', 'officeTabKey', 'findOfficeTab',
+  'activateOfficeTab', 'nextOfficeTabIndex', 'closeOfficeTabNow', 'medicalPathKey',
+  'rememberMedicalPath', 'forgetMedicalPath', 'seriesStripItems', 'syncReaderSeriesStrip',
+  'doSendMessage',
+].map(extract).join('\n');
 
-function harness(deps) {
-  const factory = new Function('deps', `
-    let { currentSidebarSessionKey, wsClient, rebuildSessionArtifacts, sidebarVisibilityBySession,
-          officeTabs, findOfficeTab, activateOfficeTab, activeOfficeTabIndex,
-          artifactSidebarVisible, artifactSidebarMode, officePanelMaximized,
-          officePanelSizeManuallySet, sessionHistoryLoading, sessionInputFiles,
-          selectedOfficeFile, sidebarStateSessionKey } = deps;
-    ${body}
-    return {
-      call: finishSidebarSessionLoad,
-      state: () => ({ activeOfficeTabIndex, artifactSidebarVisible, artifactSidebarMode,
-                      officePanelMaximized, officePanelSizeManuallySet, sessionHistoryLoading,
-                      sidebarStateSessionKey }),
-    };
-  `);
-  return factory(deps);
-}
-
-function makeDeps(overrides = {}) {
-  const activated = [];
-  const deps = {
-    currentSidebarSessionKey: () => 'task:A',
-    wsClient: { currentSessionInputFiles: () => [] },
-    rebuildSessionArtifacts: () => {},
-    sidebarVisibilityBySession: {},
-    officeTabs: {
-      count: 1,
-      get: (i) => ({ path: 'C:/w/a.docx', sessionKey: 'task:A' })[i === undefined ? 0 : 0],
+function workspace() {
+  const records = new Map();
+  const tabs = [];
+  const cancelled = [];
+  const strips = [];
+  const draftSwitches = [];
+  const noop = () => {};
+  const ui = {
+    wsClient: {
+      currentViewSessionKey: '', currentTaskSessionKey: '', connectionState: 3,
+      prepareTaskWorkspace: () => 'C:/work', setPendingCollaborationAgents: noop,
+      currentSessionInputFiles() { return records.get(this.currentViewSessionKey) || []; },
+      replaceCurrentSessionInputFiles(files) {
+        assert.ok(this.currentViewSessionKey);
+        records.set(this.currentViewSessionKey, JSON.parse(JSON.stringify(files)));
+        return true;
+      },
     },
-    findOfficeTab: () => -1,
-    activateOfficeTab: (i) => activated.push(i),
-    activeOfficeTabIndex: -1,
-    artifactSidebarVisible: false,
-    artifactSidebarMode: 'list',
-    officePanelMaximized: false,
-    officePanelSizeManuallySet: false,
-    sessionHistoryLoading: true,
-    sessionInputFiles: [],
-    selectedOfficeFile: {},
-    sidebarStateSessionKey: 'task:A',
-    ...overrides,
+    officeTabs: {
+      get count() { return tabs.length; }, get: i => tabs[i],
+      setProperty: (i, key, value) => { tabs[i][key] = value; },
+      remove: i => tabs.splice(i, 1),
+    },
+    officeViewsRepeater: { itemAt: i => ({ officeView: {
+      cancel: () => cancelled.push(tabs[i].sessionKey),
+      setSeriesStrip: (items, active) => strips.push([items.length, active]),
+    } }) },
+    sidebarStateSessionKey: '', sidebarVisibilityBySession: {}, submittingFirstMessage: false,
+    splitViewEnabled: true, splitMode: false, splitMiddleCollapsed: false, splitMiddleTab: 'files',
+    splitReaderFullscreen: false, sessionInputFiles: [], medicalHistory: [], readerThumbs: {},
+    activeOfficeTabIndex: -1, selectedOfficeFile: {}, officePanelMaximized: false,
+    officePanelSizeManuallySet: false, artifactSidebarMode: 'list', artifactSidebarVisible: false,
+    get officeDocumentVisible() { return this.artifactSidebarMode !== 'list'; },
+    setReaderFullscreen: on => { ui.splitReaderFullscreen = on; },
+    treeRowMenu: { close: noop }, hideResourcePopover: noop, rebuildSessionArtifacts: noop,
+    refreshArtifactGroups: noop, Qt: { callLater: fn => fn() }, console: { log: noop },
+    fileTreeProvider: { reset: noop, describeAll: paths => paths.map(path => ({ path })) },
+    sessionHistoryLoading: false, sessionHistoryError: false, viewingControllerSession: true,
+    textInputArea: {
+      attachedFiles: [],
+      switchDraft: (from, to, clear) => draftSwitches.push([from, to, !!clear]),
+    }, window: {},
+    dropdownSelectionWorkSpace: { rememberRecentFolder: noop },
+    imagingDomainPromptBlock: () => '', commitChatSelections: noop,
+    $MainViewController: { sendMessage: () => select('A') },
   };
-  deps.__activated = activated;
-  return deps;
+  ui.newTaskRec = ui;
+  vm.runInNewContext(code, ui);
+  function select(key) {
+    ui.wsClient.currentViewSessionKey = key;
+    ui.beginSidebarSessionSwitch();
+  }
+  function open(file, kind = 'medical') {
+    tabs.push({ sessionKey: ui.sidebarStateSessionKey, path: file, kind });
+    if (kind === 'medical') ui.rememberMedicalPath(file, file);
+    ui.activateOfficeTab(tabs.length - 1);
+  }
+  return { ui, records, tabs, cancelled, strips, draftSwitches, select, open };
 }
 
-// 1. 后台历史重载：面板上正开着文件 → 什么都不许动
+// 首条消息才分配会话。发送前的目录和影像须保留，引用子项不重复挂载。
 {
-  const deps = makeDeps({
-    activeOfficeTabIndex: 0,
-    artifactSidebarVisible: true,
-    artifactSidebarMode: 'preview',
-    officePanelMaximized: true,
-    selectedOfficeFile: { path: 'C:/w/a.docx' },
-    officeTabs: { count: 1, get: () => ({ path: 'C:/w/a.docx', sessionKey: 'task:A' }) },
-  });
-  const h = harness(deps);
-  h.call();
-  assert.deepEqual(h.state(), {
-    activeOfficeTabIndex: 0,
-    artifactSidebarVisible: true,
-    artifactSidebarMode: 'preview',
-    officePanelMaximized: true,
-    officePanelSizeManuallySet: false,
-    sessionHistoryLoading: false,
-    sidebarStateSessionKey: 'task:A',
-  }, 'a background history reload must not reset the open preview');
-  assert.equal(deps.__activated.length, 0, 'must not re-activate a tab while one is showing');
+  const { ui, records, tabs, cancelled, strips, draftSwitches, select, open } = workspace();
+  ui.appendSessionInputs([{ path: 'C:/case', isDir: true }], false);
+  open('C:/case/a.nii');
+  assert.equal(records.size, 0);
+  ui.doSendMessage('read', [{ path: 'C:/case/a.nii' }, { path: 'C:/other.txt' }]);
+  assert.deepEqual(records.get('A').map(f => f.path), ['C:/case', 'C:/other.txt']);
+  assert.equal(ui.submittingFirstMessage, false);
+  assert.deepEqual(draftSwitches, [], 'first send adopts the draft workspace');
+  assert.equal(tabs[0].sessionKey, 'A');
+  assert.equal(ui.splitMiddleTab, 'reader');
+  assert.deepEqual(cancelled, []);
+  ui.splitReaderFullscreen = true;
+  ui.splitSelection = ['C:/case/a.nii'];
+  ui.splitMiddleCollapsed = true;
+  select('B');
+  assert.deepEqual(draftSwitches, [['A', 'B', false]]);
+  assert.deepEqual(cancelled, ['A']);
+  assert.equal(ui.splitReaderFullscreen, false);
+  assert.equal(ui.splitSelection.length, 0);
+  assert.equal(ui.sessionInputFiles.length, 0);
+  assert.equal(ui.medicalHistory.length, 0);
+  assert.equal(ui.activeOfficeTabIndex, -1);
+  assert.equal(ui.artifactSidebarMode, 'list');
+  assert.equal(ui.splitMiddleTab, 'files');
+  assert.equal(records.has('B'), false);
+  ui.appendSessionInputs([{ path: 'C:/B.txt' }], false);
+  open('C:/case/a.nii');
+  select('A');
+  assert.deepEqual(draftSwitches.at(-1), ['B', 'A', false]);
+  assert.deepEqual(cancelled, ['A', 'B']);
+  assert.equal(ui.splitMiddleCollapsed, true);
+  assert.equal(ui.splitMiddleTab, 'reader');
+  assert.equal(ui.activeOfficeTabIndex, 0);
+  assert.equal(ui.sessionInputFiles.length, 2);
+  assert.deepEqual(strips.at(-1), [1, 'C:/case/a.nii']);
+  ui.forgetMedicalPath('C:/case/a.nii');
+  assert.equal(tabs.length, 1);
+  assert.equal(tabs[0].sessionKey, 'B', 'removal must respect the session even for identical paths');
+  select('B');
+  assert.equal(ui.medicalHistory.length, 1);
+  assert.equal(ui.activeOfficeTabIndex, 0, 'restore by path after tab indices change');
+  assert.equal(ui.sessionInputFiles[0].path, 'C:/B.txt');
+  ui.removeSplitRoot('c:\\b.TXT');
+  select('A');
+  select('B');
+  assert.deepEqual(records.get('B'), []);
+  assert.equal(ui.sessionInputFiles.length, 0);
+  assert.equal(ui.splitMode, false);
 }
 
-// 2. 编辑态同样不能被后台重载打断
+// 从空白草稿进入历史对话，不能把草稿归到旧会话，也不能改写已保存的树。
 {
-  const deps = makeDeps({
-    activeOfficeTabIndex: 0,
-    artifactSidebarVisible: true,
-    artifactSidebarMode: 'edit',
-    officeTabs: { count: 1, get: () => ({ path: 'C:/w/a.docx', sessionKey: 'task:A' }) },
-  });
-  const h = harness(deps);
-  h.call();
-  assert.equal(h.state().artifactSidebarMode, 'edit', 'edit mode must survive a history reload');
-  assert.equal(h.state().artifactSidebarVisible, true, 'panel must stay open in edit mode');
+  const { ui, records, tabs, draftSwitches, select, open } = workspace();
+  records.set('A', [{ path: 'C:/saved' }]);
+  ui.appendSessionInputs([{ path: 'C:/draft' }], false);
+  open('C:/draft.nii');
+  select('A');
+  assert.equal(tabs.length, 0);
+  assert.equal(ui.medicalHistory.length, 0);
+  assert.equal(ui.sessionInputFiles[0].path, 'C:/saved');
+  assert.equal(ui.splitMode, true);
+  assert.equal(ui.appendSessionInputs([{ path: 'c:/SAVED' }], false), 0);
+  select('');
+  assert.equal(ui.splitMode, false);
+  assert.equal(ui.sessionInputFiles.length, 0);
+  ui.appendSessionInputs([{ path: 'C:/new' }], false);
+  ui.beginSidebarSessionSwitch(true);
+  assert.equal(ui.sessionInputFiles.length, 0);
+  assert.deepEqual(draftSwitches, [['', 'A', false], ['A', '', false], ['', '', false]]);
+  ui.beginSidebarSessionSwitch(true, true);
+  assert.deepEqual(draftSwitches.at(-1), ['', '', true], 'account change clears all drafts');
 }
 
-// 3. 面板上有标签但属于别的会话（切换中）→ 仍走恢复逻辑，不因标签存在就短路
+// 文档预览和编辑不被历史刷新打断。过期的快照不能打开其他会话的标签。
 {
-  const deps = makeDeps({
-    activeOfficeTabIndex: 0,
-    artifactSidebarVisible: true,
-    artifactSidebarMode: 'preview',
-    officeTabs: { count: 1, get: () => ({ path: 'C:/w/old.docx', sessionKey: 'task:B' }) },
-  });
-  const h = harness(deps);
-  h.call();
-  assert.equal(h.state().artifactSidebarMode, 'list', 'a tab from another session must not block restore');
-}
-
-// 4. 切到某会话：该会话有快照且文件标签还开着 → 恢复预览（原有功能）
-{
-  const deps = makeDeps({
-    sidebarVisibilityBySession: { 'task:A': { visible: true, activePath: 'C:/w/a.docx' } },
-    activeOfficeTabIndex: 5, // 上一次会话留下的索引；恢复分支不该把它清成 -1
-    officeTabs: { count: 2, get: (i) => [{ path: 'C:/w/b.pdf', sessionKey: 'task:B' },
-                                         { path: 'C:/w/a.docx', sessionKey: 'task:A' }][i] },
-    findOfficeTab: (p, k) => (String(p).toLowerCase().endsWith('a.docx') && k === 'task:A' ? 1 : -1),
-  });
-  const h = harness(deps);
-  h.call();
-  assert.deepEqual(deps.__activated, [1], 'restore must re-activate the remembered file');
-  assert.equal(h.state().activeOfficeTabIndex, 5,
-    'the restore branch must not reset the active tab index');
-  assert.equal(h.state().artifactSidebarVisible, true,
-    'restored visibility comes from the snapshot');
-}
-
-// 5. 切到某会话但没有快照 → 回到文件列表并收起（保持原有行为）
-{
-  const deps = makeDeps({ sidebarVisibilityBySession: {} });
-  const h = harness(deps);
-  h.call();
-  assert.equal(h.state().artifactSidebarMode, 'list', 'no snapshot -> file list');
-  assert.equal(h.state().artifactSidebarVisible, false, 'no snapshot -> panel hidden');
-}
-
-// 6. 快照里的文件标签已经关掉了 → 回列表，可见性沿用快照
-{
-  const deps = makeDeps({
-    sidebarVisibilityBySession: { 'task:A': { visible: true, activePath: 'C:/w/gone.docx' } },
-    findOfficeTab: () => -1,
-  });
-  const h = harness(deps);
-  h.call();
-  assert.equal(h.state().artifactSidebarMode, 'list', 'closed tab -> file list');
-  assert.equal(h.state().artifactSidebarVisible, true, 'visibility falls back to the snapshot');
+  const { ui, tabs, records, cancelled, select, open } = workspace();
+  select('A');
+  assert.equal(ui.artifactSidebarVisible, false);
+  open('C:/a.docx', 'office');
+  ui.officePanelMaximized = true;
+  for (const mode of ['preview', 'edit']) {
+    ui.artifactSidebarMode = mode;
+    ui.sessionHistoryLoading = true;
+    ui.finishSidebarSessionLoad();
+    assert.equal(ui.sessionHistoryLoading, false);
+    assert.equal(ui.artifactSidebarMode, mode);
+    assert.equal(ui.officePanelMaximized, true);
+    assert.equal(ui.activeOfficeTabIndex, 0);
+  }
+  select('B');
+  assert.equal(ui.activeOfficeTabIndex, -1);
+  assert.deepEqual(cancelled, []);
+  records.set('B', [{ path: 'C:/from-history' }]);
+  ui.finishSidebarSessionLoad();
+  assert.equal(ui.sessionInputFiles[0].path, 'C:/from-history');
+  select('A');
+  assert.equal(ui.activeOfficeTabIndex, 0);
+  assert.equal(ui.officePanelMaximized, true);
+  select('B');
+  tabs.length = 0;
+  select('A');
+  assert.equal(ui.artifactSidebarMode, 'list');
+  assert.equal(ui.artifactSidebarVisible, true);
+  assert.equal(ui.officePanelMaximized, false);
 }
 
 console.log('sidebar restore checks passed');

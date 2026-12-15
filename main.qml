@@ -3072,12 +3072,8 @@ ApplicationWindow {
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
                                         window.leftSelectedIndex = targetIndex
-                                        if (targetIndex === 0) {
-                                            // 点「新建任务」就是要回欢迎页；并排工作区开着时
-                                            // 欢迎页是隐藏的（只看 splitMode），这里先退出去
+                                        if (targetIndex === 0)
                                             newTaskRec.resetChatSelectionState()
-                                            newTaskRec.exitSplit()
-                                        }
                                         leftMidPanel.activeAgentId = ""
                                         leftMidPanel.activeSessionKey = ""
                                         chatModel.clear()
@@ -3147,12 +3143,8 @@ ApplicationWindow {
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
                                         window.leftSelectedIndex = targetIndex
-                                        if (targetIndex === 0) {
-                                            // 点「新建任务」就是要回欢迎页；并排工作区开着时
-                                            // 欢迎页是隐藏的（只看 splitMode），这里先退出去
+                                        if (targetIndex === 0)
                                             newTaskRec.resetChatSelectionState()
-                                            newTaskRec.exitSplit()
-                                        }
                                         leftMidPanel.activeAgentId = ""
                                         leftMidPanel.activeSessionKey = ""
                                         chatModel.clear()
@@ -4341,6 +4333,7 @@ ApplicationWindow {
                 property bool sessionHistoryError: false
                 property string sidebarStateSessionKey: ""
                 property var sidebarVisibilityBySession: ({})
+                property bool submittingFirstMessage: false
                 property bool officeSaveRequested: false
                 property bool officeEditPending: false
                 property bool officePreviewPending: false
@@ -4349,7 +4342,7 @@ ApplicationWindow {
                 readonly property bool officeDocumentVisible: artifactSidebarMode === "preview"
                                                              || artifactSidebarMode === "edit"
                 readonly property int currentSessionOfficeTabCount: {
-                    var key = currentSidebarSessionKey()
+                    var key = sidebarStateSessionKey
                     var count = 0
                     for (var i = 0; i < officeTabs.count; i++) {
                         if (String(officeTabs.get(i).sessionKey || "") === key)
@@ -4369,12 +4362,9 @@ ApplicationWindow {
                 // 并排模式：往对话里拖了文件夹后，对话缩到左边，
                 // 右侧把「输入文件」树和「产物」一起摊开。
                 property bool splitMode: false
-                property var splitRoots: []
-                // 只有"回到新建任务页"才退出并排；面板被历史快照临时关掉不算
-                onIsNewTaskWelcomeChanged: {
-                    if (isNewTaskWelcome && splitMode)
-                        exitSplit()
-                }
+                readonly property var splitRoots: sessionInputFiles.map(function(file) {
+                    return String(file.path || "")
+                })
                 // 右栏占满剩余宽度时，左侧导航留着只会挤占对话列
                 onSplitModeChanged: {
                     if (splitMode) {
@@ -4643,9 +4633,6 @@ ApplicationWindow {
 
                 onSplitArtifactFilterChanged: refreshArtifactGroups()
                 onSessionArtifactsChanged: refreshArtifactGroups()
-                // 回答结束会重载历史，并按"离开会话时的快照"重放面板可见性，
-                // 那一下会把 artifactSidebarVisible 改回 false。并排期间不能让它生效，
-                // 否则刚展开的文件面板会被收掉、聊天区自动变回大屏。
                 // 右侧栏已经废弃，「产物」在中栏 tab 里；
                 // 这个标志只留给锚点判断（并排时不再有右栏，恒为 false）
                 readonly property bool artifactPanelVisible: false
@@ -4718,48 +4705,49 @@ ApplicationWindow {
                     splitMiddleCollapsed = !splitMiddleCollapsed
                 }
 
-                function enterSplit(paths) {
-                    if (!splitViewEnabled)
-                        return
-                    var list = []
-                    for (var i = 0; i < (paths || []).length; ++i) {
-                        var p = String(paths[i] || "")
-                        if (p.length > 0)
-                            list.push(p)
+                // 只有明确编辑列表或首次发送才写库，切换、收起、重载都不写。
+                function setSessionInputs(files) {
+                    sessionInputFiles = files
+                    if (sidebarStateSessionKey && !wsClient.replaceCurrentSessionInputFiles(files)) {
+                        errorToast.text = qsTr("输入文件列表保存失败，重新打开对话后可能丢失")
+                        errorToast.visible = true
+                        errorToastTimer.restart()
+                        return false
                     }
-                    if (list.length === 0)
+                    return true
+                }
+
+                function restoreSessionInputs() {
+                    var files = wsClient.currentSessionInputFiles()
+                    if (!files.length)
                         return
-                    splitRoots = list
-                    enterSplitWorkspace()
+                    sessionInputFiles = files
+                    if (splitViewEnabled && !splitMode)
+                        enterSplitWorkspace()
                 }
 
                 /// 从「输入文件」里去掉一个根目录（行尾 ⋯→删除）；没有根了就退出工作区
                 function removeSplitRoot(path) {
-                    var target = String(path || "")
+                    var target = officeTabKey(path)
                     if (target.length === 0)
                         return
                     var keep = []
-                    for (var i = 0; i < splitRoots.length; ++i) {
-                        if (String(splitRoots[i] || "") !== target)
-                            keep.push(splitRoots[i])
+                    for (var i = 0; i < sessionInputFiles.length; ++i) {
+                        if (officeTabKey(sessionInputFiles[i].path) !== target)
+                            keep.push(sessionInputFiles[i])
                     }
-                    if (keep.length === splitRoots.length)
+                    if (keep.length === sessionInputFiles.length)
                         return
-                    if (keep.length === 0) {
+                    setSessionInputs(keep)
+                    if (keep.length === 0)
                         exitSplit()
-                        return
-                    }
-                    splitRoots = keep
                 }
 
                 function exitSplit() {
                     if (splitReaderFullscreen)
                         setReaderFullscreen(false)
                     splitMode = false
-                    splitRoots = []
                     splitSelection = []
-                    // 并排里的面板不跟会话走，退出时得自己收干净，
-                    // 否则回到新建任务页右侧还挂着一个空产物面板
                     artifactSidebarVisible = false
                     artifactSidebarMode = "list"
                 }
@@ -4869,45 +4857,63 @@ ApplicationWindow {
                         wsClient.switchTaskSession(viewKey)
                 }
 
-                function beginSidebarSessionSwitch() {
+                function beginSidebarSessionSwitch(resetDraft, clearAllDrafts) {
                     var nextKey = currentSidebarSessionKey()
-                    if (nextKey === sidebarStateSessionKey)
+                    var previousKey = sidebarStateSessionKey
+                    if (nextKey === previousKey && (nextKey || !resetDraft))
                         return
                     sessionHistoryLoading = false
                     sessionHistoryError = false
-                    // 并排视图期间，中栏（输入文件树 + 阅片台）和里面打开的文件
-                    // 属于「窗口工作区」，不跟会话走：换会话只换会话数据（产物、
-                    // 输入文件列表），标签、当前影像、面板宽度全部保留，否则
-                    // 一换对话阅片台就退回空白提示、产物面板也被收起。
-                    if (splitMode) {
+
+                    // 首次发送会同步分配会话键。只有这次可以把草稿交给新会话。
+                    if (submittingFirstMessage && !previousKey && nextKey) {
+                        sidebarStateSessionKey = nextKey
                         for (var t = 0; t < officeTabs.count; ++t) {
-                            if (String(officeTabs.get(t).sessionKey || "") !== nextKey)
+                            if (!officeTabs.get(t).sessionKey)
                                 officeTabs.setProperty(t, "sessionKey", nextKey)
                         }
-                        sidebarStateSessionKey = nextKey
-                        sessionInputFiles = []
-                        sessionArtifacts = []
-                        artifactHighlights = ({})
-                        hideResourcePopover()
+                        if (sessionInputFiles.length)
+                            setSessionInputs(sessionInputFiles)
                         return
                     }
-                    var states = ({})
-                    for (var key in sidebarVisibilityBySession)
-                        states[key] = sidebarVisibilityBySession[key]
-                    if (sidebarStateSessionKey) {
-                        states[sidebarStateSessionKey] = {
+
+                    textInputArea.switchDraft(previousKey, nextKey, clearAllDrafts)
+                    if (previousKey) {
+                        sidebarVisibilityBySession[previousKey] = {
                             visible: artifactSidebarVisible,
-                            activePath: String(selectedOfficeFile.path || ""),
+                            split: splitMode,
+                            collapsed: splitMiddleCollapsed,
+                            page: splitMiddleTab,
+                            history: medicalHistory,
+                            activePath: officeDocumentVisible && activeOfficeTabIndex >= 0
+                                        ? String(selectedOfficeFile.path || "") : "",
                             maximized: officePanelMaximized,
                             sizeManuallySet: officePanelSizeManuallySet
                         }
                     }
-                    sidebarVisibilityBySession = states
-                    sidebarStateSessionKey = nextKey
+                    // 阅片宿主共用一个本地控制入口。先释放旧宿主，再让新会话的 Loader 启动。
+                    for (var i = officeTabs.count - 1; i >= 0; --i) {
+                        var tab = officeTabs.get(i)
+                        if (tab.sessionKey !== previousKey)
+                            continue
+                        if (tab.kind === "medical" || !previousKey) {
+                            var host = officeViewsRepeater.itemAt(i)
+                            if (host && host.officeView)
+                                host.officeView.cancel()
+                        }
+                        if (!previousKey)
+                            officeTabs.remove(i)
+                    }
+                    if (splitReaderFullscreen)
+                        setReaderFullscreen(false)
+                    treeRowMenu.close()
+                    hideResourcePopover()
+                    fileTreeProvider.reset()
+                    splitSelection = []
                     sessionInputFiles = []
                     sessionArtifacts = []
                     artifactHighlights = ({})
-                    hideResourcePopover()
+                    artifactTurnFilter = []
                     officeMoreMenuVisible = false
                     officeSaveRequested = false
                     officeEditPending = false
@@ -4915,49 +4921,28 @@ ApplicationWindow {
                     selectedOfficeFile = ({})
                     activeOfficeTabIndex = -1
                     artifactSidebarMode = "list"
-                    artifactSidebarVisible = false
+
+                    var saved = sidebarVisibilityBySession[nextKey]
+                    medicalHistory = saved ? saved.history : []
+                    sidebarStateSessionKey = nextKey
+                    splitMiddleTab = saved ? saved.page : "files"
+                    splitMode = !!nextKey && (saved ? saved.split : splitMode)
+                    artifactSidebarVisible = saved ? saved.visible : splitMode
+                    var index = saved && saved.activePath ? findOfficeTab(saved.activePath, nextKey) : -1
+                    officePanelMaximized = index >= 0 && saved.maximized
+                    officePanelSizeManuallySet = index >= 0 && saved.sizeManuallySet
+                    if (nextKey)
+                        restoreSessionInputs()
+                    if (index >= 0)
+                        activateOfficeTab(index, saved.page)
+                    splitMiddleCollapsed = !!(saved && saved.collapsed)
                 }
 
                 function finishSidebarSessionLoad() {
-                    var key = currentSidebarSessionKey()
-                    // 这个函数既在「切到某个会话」时调用，也在任何一次后台历史重载
-                    // （回答结束、任务状态更新等）后调用。后者发生时面板上可能正开着
-                    // 文件，此时绝不能拿「上次离开会话时存的快照」把用户正在看的东西
-                    // 重置掉——那会让预览莫名退回文件列表甚至收起。
-                    var showingOpenFile = activeOfficeTabIndex >= 0
-                                          && activeOfficeTabIndex < officeTabs.count
-                                          && String(officeTabs.get(activeOfficeTabIndex).sessionKey
-                                                    || "") === key
-                    sidebarStateSessionKey = key
-                    sessionInputFiles = wsClient.currentSessionInputFiles()
+                    // 历史可能为旧会话补出附件。后台刷新不能重放面板快照或重置文件树。
+                    if (sidebarStateSessionKey && !sessionInputFiles.length)
+                        restoreSessionInputs()
                     rebuildSessionArtifacts()
-                    // 并排视图期间：只刷新数据，不重放面板快照。
-                    // 回答结束会触发一次历史重载，重放会把面板切走/收起，
-                    // 表现就是"AI 答完又跳回大屏"。
-                    if (splitMode) {
-                        sessionHistoryLoading = false
-                        return
-                    }
-                    if (showingOpenFile) {
-                        sessionHistoryLoading = false
-                        return
-                    }
-                    var saved = sidebarVisibilityBySession[key]
-                    officePanelMaximized = !!(saved && saved.maximized)
-                    officePanelSizeManuallySet = !!(saved && saved.sizeManuallySet)
-                    var activePath = String((saved && saved.activePath) || "")
-                    var activeIndex = activePath ? findOfficeTab(activePath, key) : -1
-                    if (activeIndex >= 0) {
-                        activateOfficeTab(activeIndex)
-                        artifactSidebarVisible = !!saved.visible
-                    } else {
-                        activeOfficeTabIndex = -1
-                        selectedOfficeFile = ({})
-                        artifactSidebarMode = "list"
-                        officePanelMaximized = false
-                        officePanelSizeManuallySet = false
-                        artifactSidebarVisible = !!(saved && saved.visible)
-                    }
                     sessionHistoryLoading = false
                 }
 
@@ -5223,7 +5208,8 @@ ApplicationWindow {
                         var mergeIntoJbrowse = mergingJbrowse
                         Qt.callLater(function() {
                             var host = officeViewsRepeater.itemAt(reloadIndex)
-                            if (!host || !host.officeView || reloadIndex !== activeOfficeTabIndex)
+                            if (!host || !host.active || !host.officeView
+                                    || (!mergeIntoJbrowse && host.path !== path))
                                 return
                             if (mergeIntoJbrowse && host.officeView.addFile) {
                                 if (host.officeView.addFile(path))
@@ -5350,7 +5336,7 @@ ApplicationWindow {
                     var tabIndex = -1
                     for (var i = officeTabs.count - 1; i >= 0; --i) {
                         var tab = officeTabs.get(i)
-                        if (String(tab.kind || "") !== "medical")
+                        if (tab.kind !== "medical" || tab.sessionKey !== currentSidebarSessionKey())
                             continue
                         if (medicalPathKey(tab.path) !== key)
                             continue
@@ -5634,7 +5620,7 @@ ApplicationWindow {
                     if (idx < 0 || idx >= officeTabs.count)
                         return
                     var tab = officeTabs.get(idx)
-                    if (String(tab.kind || "") !== "medical")
+                    if (tab.kind !== "medical" || tab.sessionKey !== currentSidebarSessionKey())
                         return
                     var host = officeViewsRepeater.itemAt(idx)
                     if (!host || !host.officeView || !host.officeView.setSeriesStrip)
@@ -5683,142 +5669,57 @@ ApplicationWindow {
                         requestReaderThumbs()
                 }
 
-                /// 拖进来的路径：空的直接进入；已有根目录时问用户追加还是替换
-
-                /// 路径归一化：只用来比较（Windows 下反斜杠路径和正斜杠路径是同一个）
-                function inputPathKey(path) {
-                    var text = String(path || "")
-                    var out = ""
-                    for (var i = 0; i < text.length; ++i) {
-                        var ch = text.charAt(i)
-                        if (ch === String.fromCharCode(92))
-                            out += "/"
-                        else if (ch === "/" && out.charAt(out.length - 1) === "/")
-                            continue
-                        else
-                            out += ch
-                    }
-                    return out.toLowerCase()
-                }
-
-                /// 把一批路径并进现有根目录（按归一化路径去重）
-                function mergeSplitRoots(extra) {
-                    var merged = []
+                /// 引用目录里的子文件时，不把它再列成一个根节点。
+                function appendSessionInputs(described, fromMessage) {
+                    var merged = sessionInputFiles.slice(0)
                     var seen = ({})
-                    var base = splitRoots || []
-                    for (var i = 0; i < base.length; ++i) {
-                        var key = String(base[i] || "")
-                        if (key.length === 0 || seen[inputPathKey(key)])
-                            continue
-                        seen[inputPathKey(key)] = true
-                        merged.push(key)
+                    var directories = []
+                    for (var i = 0; i < merged.length; ++i) {
+                        var rootKey = officeTabKey(merged[i].path)
+                        seen[rootKey] = true
+                        if (fromMessage && merged[i].folder)
+                            directories.push(rootKey.replace(/\/$/, "") + "/")
                     }
-                    for (var j = 0; j < (extra || []).length; ++j) {
-                        var item = String(extra[j] || "")
-                        if (item.length === 0 || seen[inputPathKey(item)])
-                            continue
-                        seen[inputPathKey(item)] = true
-                        merged.push(item)
-                    }
-                    return merged
-                }
-
-                /// 拖进来的根目录（文件夹或单个文件）：
-                /// - 还没有根目录 → 直接进入工作区；
-                /// - 已有根目录、这次只有文件 → 静默追加，不打断；
-                /// - 已有根目录、这次带文件夹 → 问「追加 / 替换 / 取消」。
-                function handleDroppedRoots(paths) {
-                    var list = []
-                    for (var i = 0; i < (paths || []).length; ++i) {
-                        var p = String(paths[i] || "")
-                        if (p.length > 0)
-                            list.push(p)
-                    }
-                    if (list.length === 0)
-                        return
-                    var described = fileTreeProvider.describeAll(list)
-                    var dirCount = 0
-                    for (var d = 0; d < described.length; ++d) {
-                        if (described[d].isDir)
-                            ++dirCount
-                    }
-                    if (splitRoots.length === 0) {
-                        enterSplit(list)
-                        return "entered"
-                    }
-                    // 已经有根目录了：默认一律追加（原来这里会弹「追加/替换」对话框，
-                    // 用户明确要求去掉，替换用列表里的删除即可）
-                    var merged = mergeSplitRoots(list)
-                    if (merged.length === splitRoots.length) {
-                        // 全是已经在列表里的：什么都不用做，但要给个交代
-                        console.log("[DropRoots] duplicate, ignored")
-                        return "duplicate"
-                    }
-                    console.log("[DropRoots] append dirs=" + dirCount
-                                + " files=" + (list.length - dirCount))
-                    splitRoots = merged
-                    return "appended"
-                }
-
-                /// 中栏（含阅片台页）拖进来的东西：
-                /// 文件夹和单个文件都进「输入文件」；只拖了一个文件时顺带打开它
-                ///（影像进阅片台，其它进中栏预览），多选时不抢焦点。
-                function handleMiddleDrop(paths) {
-                    var list = []
-                    for (var i = 0; i < (paths || []).length; ++i) {
-                        var p = String(paths[i] || "")
-                        if (p.length > 0)
-                            list.push(p)
-                    }
-                    if (list.length === 0)
-                        return
-                    var described = fileTreeProvider.describeAll(list)
-                    var dirs = []
-                    var files = []
-                    var all = []
+                    var added = 0
                     for (var j = 0; j < described.length; ++j) {
-                        var p2 = String(described[j].path || "")
-                        if (p2.length === 0)
+                        var file = described[j]
+                        var key = officeTabKey(file.path)
+                        if (!key || seen[key] || directories.some(function(dir) { return key.indexOf(dir) === 0 }))
                             continue
-                        all.push(p2)
-                        if (described[j].isDir)
-                            dirs.push(p2)
-                        else
-                            files.push(p2)
+                        seen[key] = true
+                        merged.push({ path: file.path, name: file.name, folder: !!file.isDir })
+                        ++added
                     }
-                    console.log("[MiddleDrop] dirs=" + dirs.length
-                                + " files=" + files.length
-                                + " roots=" + splitRoots.length)
-                    if (all.length === 0)
-                        return
-                    // 一律只加进「输入文件」，不自动打开预览/阅片台：
-                    // 拖进来的人第一眼要看到的是"它进列表了"，
-                    // 想看内容再双击（影像也可以勾选后「在阅片台打开」）。
-                    // 注意要像点标签页那样把打开的文档收起来，否则预览还盖在上面，
-                    // 列表在底下变了也看不见。
-                    splitMiddleTab = "files"
-                    if (officeDocumentVisible) {
-                        activeOfficeTabIndex = -1
-                        artifactSidebarMode = "list"
-                    }
-                    var how = handleDroppedRoots(all)
-                    // 给一句明确反馈：不然"到底有没有加进去"只能靠猜
-                    if (how === "duplicate") {
-                        errorToast.text = qsTr("已经在输入文件里了")
-                        errorToast.visible = true
-                        errorToastTimer.restart()
-                    } else if (how === "entered") {
-                        errorToast.text = qsTr("已打开输入文件：%1 项").arg(all.length)
-                        errorToast.visible = true
-                        errorToastTimer.restart()
-                    } else if (how === "appended") {
-                        errorToast.text = qsTr("已追加 %1 项到输入文件").arg(all.length)
-                        errorToast.visible = true
-                        errorToastTimer.restart()
-                    }
+                    if (added && !setSessionInputs(merged))
+                        return -1
+                    return added
                 }
 
-
+                function handleMiddleDrop(paths) {
+                    if (!splitViewEnabled || !paths || !paths.length)
+                        return
+                    var described = fileTreeProvider.describeAll(paths)
+                    if (!described.length)
+                        return
+                    var first = sessionInputFiles.length === 0
+                    var added = appendSessionInputs(described, false)
+                    if (!splitMode)
+                        enterSplitWorkspace()
+                    splitMiddleCollapsed = false
+                    splitMiddleTab = "files"
+                    activeOfficeTabIndex = -1
+                    artifactSidebarMode = "list"
+                    if (added < 0)
+                        return
+                    if (!added)
+                        errorToast.text = qsTr("已经在输入文件里了")
+                    else if (first)
+                        errorToast.text = qsTr("已打开输入文件：%1 项").arg(added)
+                    else
+                        errorToast.text = qsTr("已追加 %1 项到输入文件").arg(added)
+                    errorToast.visible = true
+                    errorToastTimer.restart()
+                }
 
                 /// 确保三栏工作区已经展开（预览要显示在中栏，中栏得先在）
                 function ensureWorkspace() {
@@ -5885,6 +5786,11 @@ ApplicationWindow {
                         return
                     var owner = String(officeTabs.get(index).sessionKey || "")
                     var wasActive = index === activeOfficeTabIndex
+                    if (officeTabs.get(index).kind === "medical") {
+                        var host = officeViewsRepeater.itemAt(index)
+                        if (host && host.officeView)
+                            host.officeView.cancel()
+                    }
                     officeTabs.remove(index)
                     if (!wasActive) {
                         if (index < activeOfficeTabIndex)
@@ -5977,28 +5883,6 @@ ApplicationWindow {
                         folder: info.isDirectory === true
                     }
                     openOfficeFile(file, "artifacts")
-                }
-
-                function closeOfficeDocument() {
-                    var owner = currentSidebarSessionKey()
-                    officeSaveRequested = false
-                    officeEditPending = false
-                    officePreviewPending = false
-                    officeMoreMenuVisible = false
-                    artifactSidebarMode = "list"
-                    for (var i = officeTabs.count - 1; i >= 0; i--) {
-                        var tab = officeTabs.get(i)
-                        if (String(tab.sessionKey || "") !== owner)
-                            continue
-                        var host = officeViewsRepeater.itemAt(i)
-                        if (host && host.officeClient && host.officeClient.busy)
-                            host.officeClient.cancel()
-                        officeTabs.remove(i)
-                    }
-                    selectedOfficeFile = ({})
-                    activeOfficeTabIndex = -1
-                    officePanelMaximized = false
-                    officePanelSizeManuallySet = false
                 }
 
                 function downloadOfficeFile() {
@@ -6444,6 +6328,9 @@ ApplicationWindow {
                     && window.chatTemplateOptions().length > 0
 
                 function resetChatSelectionState() {
+                    // 连续点击新建任务时没有会话键变化，也要清理未发送的工作区。
+                    if (!currentSidebarSessionKey())
+                        beginSidebarSessionSwitch(true)
                     chatSelectionsCommitted = false
                     expertSelectionLocked = false
                     knowledgeSelectionLocked = false
@@ -6724,11 +6611,20 @@ ApplicationWindow {
                     wsClient.setPendingCollaborationAgents(
                         newTaskRec.isNewTaskWelcome ? selectedCollaborationAgentIds : [])
                     textInputArea.text = ""
-                    $MainViewController.sendMessage(
-                        msg, wsPath, window.chatKnowledgeCollection)
+                    submittingFirstMessage = !currentSidebarSessionKey()
+                    try {
+                        $MainViewController.sendMessage(
+                            msg, wsPath, window.chatKnowledgeCollection)
+                    } finally {
+                        submittingFirstMessage = false
+                    }
                     sessionHistoryLoading = false
-                    wsClient.rememberCurrentSessionInputFiles(submittedFiles)
-                    sessionInputFiles = wsClient.currentSessionInputFiles()
+                    if (submittedFiles.length) {
+                        var paths = submittedFiles.map(function(file) { return file.path || file.fileUrl })
+                        appendSessionInputs(fileTreeProvider.describeAll(paths), true)
+                        if (sessionInputFiles.length && !splitMode)
+                            enterSplitWorkspace()
+                    }
                 }
 
                 function startDocxTemplate(template) {
@@ -6762,6 +6658,7 @@ ApplicationWindow {
                     leftMidPanel.activeSessionKey = ""
                     chatModel.clear()
                     wsClient.clearActiveAgentContext()
+                    beginSidebarSessionSwitch(true)
                     // Starting from the template library creates a fresh
                     // conversation and clears choices from the previous task.
                     chatSelectionsCommitted = false
@@ -6856,6 +6753,14 @@ ApplicationWindow {
                 }
                 Connections {
                     target: wsClient
+                    function onTaskSessionUserChanged() {
+                        newTaskRec.beginSidebarSessionSwitch(true, true)
+                        newTaskRec.sidebarVisibilityBySession = ({})
+                        newTaskRec.officeTabs.clear()
+                        newTaskRec.officeTabFileStates = ({})
+                        newTaskRec.readerThumbs = ({})
+                        newTaskRec.artifactThumbs = ({})
+                    }
                     function onCurrentViewSessionChanged() {
                         newTaskRec.beginChatSelectionSession(wsClient.currentTaskSessionKey || "")
                         newTaskRec.beginSidebarSessionSwitch()
@@ -6895,11 +6800,6 @@ ApplicationWindow {
                     function onCountChanged() {
                         newTaskRec.rebuildSessionArtifacts()
                         newTaskRec.refreshPendingQuestions()
-                        if (chatModel.count === 0 && !newTaskRec.sessionHistoryLoading) {
-                            newTaskRec.sessionInputFiles = []
-                            newTaskRec.closeOfficeDocument()
-                            newTaskRec.artifactSidebarVisible = false
-                        }
                         if (chatModel.count > 0)
                             newTaskRec.resetShortcutSelection()
                     }
@@ -7300,18 +7200,9 @@ ApplicationWindow {
                                         onClicked: {
                                             var key = middleFixedTab.modelData.key
                                             newTaskRec.splitMiddleTab = key
-                                            if (key === "reader") {
-                                                // 有影像标签就切到最近一个，右侧显示查看器
-                                                var last = -1
-                                                for (var i = 0; i < newTaskRec.officeTabs.count; ++i) {
-                                                    if (String(newTaskRec.officeTabs.get(i).kind
-                                                               || "") === "medical")
-                                                        last = i
-                                                }
-                                                if (last >= 0)
-                                                    newTaskRec.activateOfficeTab(last)
-                                                else
-                                                    newTaskRec.activeOfficeTabIndex = -1
+                                            var tabs = newTaskRec.medicalTabs
+                                            if (key === "reader" && tabs.length) {
+                                                newTaskRec.activateOfficeTab(tabs[tabs.length - 1].index)
                                             } else {
                                                 newTaskRec.activeOfficeTabIndex = -1
                                                 newTaskRec.artifactSidebarMode = "list"
@@ -7910,11 +7801,10 @@ ApplicationWindow {
                             treeRowMenu.openAt()
                         }
                         onDropPaths: function(paths) {
-                            newTaskRec.handleDroppedRoots(paths)
+                            newTaskRec.handleMiddleDrop(paths)
                         }
                         visible: newTaskRec.splitMiddleTab === "files"
                                  && !newTaskRec.officeDocumentVisible
-                        onFileTreeReady: openPaths(newTaskRec.splitRoots)
                     }
 
                     Column {
@@ -7963,18 +7853,8 @@ ApplicationWindow {
                     Connections {
                         target: newTaskRec
                         function onSplitRootsChanged() {
-                            // 退出工作区时 roots 会变空、splitMode 已经是 false，
-                            // 这种清空也要下发，否则下次进来树里还是上个会话的目录。
-                            if (!newTaskRec.splitMode && newTaskRec.splitRoots.length > 0)
-                                return
+                            // 页面尚未加载时，组件保留最后一次下发的列表（包括空列表）。
                             splitTree.openPaths(newTaskRec.splitRoots)
-                        }
-                        // 切换会话会先退出工作区：那时 splitMode 已经是 false，
-                        // 上面这个处理器被跳过；再进来时根目录没变，树就永远不会刷新。
-                        // 进入工作区时补一次同步，空列表会真的把上一个会话的树清掉。
-                        function onSplitModeChanged() {
-                            if (newTaskRec.splitMode)
-                                splitTree.openPaths(newTaskRec.splitRoots)
                         }
                     }
 
@@ -8010,7 +7890,7 @@ ApplicationWindow {
 
                     // 空状态：拖进来 / 快捷键 / 直接点这个按钮
                     Column {
-                        visible: newTaskRec.splitRoots.length === 0
+                        visible: splitTree.rootCount === 0
                                  && newTaskRec.splitMiddleTab === "files"
                         anchors.centerIn: parent
                         width: Math.min(360, parent.width - 48)
@@ -8649,10 +8529,12 @@ ApplicationWindow {
                                     // 编译期看不到 seriesPicked，不静音就是一条 warning
                                     ignoreUnknownSignals: true
                                     function onSeriesPicked(path) {
-                                        newTaskRec.activateMedicalPath(path)
+                                        if (officeViewHost.active)
+                                            newTaskRec.activateMedicalPath(path)
                                     }
                                     function onSeriesRemoveRequested(path) {
-                                        newTaskRec.forgetMedicalPath(path)
+                                        if (officeViewHost.active)
+                                            newTaskRec.forgetMedicalPath(path)
                                     }
                                 }
 
@@ -8748,6 +8630,9 @@ ApplicationWindow {
 
                                 Loader {
                                     id: tabOfficeLoader
+                                    active: officeViewHost.kind !== "medical"
+                                            || officeViewHost.sessionKey === newTaskRec.sidebarStateSessionKey
+                                            || (newTaskRec.submittingFirstMessage && !officeViewHost.sessionKey)
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.top: staleFileBanner.bottom
@@ -8777,13 +8662,16 @@ ApplicationWindow {
                                     ignoreUnknownSignals: true
                                     // 阅片台页面里的「全屏」按钮：窗口与宿主布局一起切
                                     function onViewerFullscreenRequested(fullscreen) {
-                                        newTaskRec.setReaderFullscreen(fullscreen)
+                                        if (officeViewHost.active)
+                                            newTaskRec.setReaderFullscreen(fullscreen)
                                     }
                                     function onViewerLoaded() {
                                         // 页面加载完再把宿主当前的全屏状态回写一次
-                                        if (newTaskRec.splitReaderFullscreen)
+                                        if (officeViewHost.active && newTaskRec.splitReaderFullscreen)
                                             Qt.callLater(function() {
-                                                tabOfficeLoader.item.setFullscreen(true)
+                                                if (officeViewHost.active && tabOfficeLoader.item
+                                                        && newTaskRec.splitReaderFullscreen)
+                                                    tabOfficeLoader.item.setFullscreen(true)
                                             })
                                     }
                                     function onDocumentSaved(filePath) {
@@ -9907,7 +9795,7 @@ ApplicationWindow {
                             }
                             onFolderDropped: function(paths) {
                                 if (newTaskRec.splitViewEnabled) {
-                                    newTaskRec.enterSplit(paths)
+                                    newTaskRec.handleMiddleDrop(paths)
                                     return
                                 }
                                 // 并排视图关闭时退回原有行为：文件夹也当附件插进去
@@ -20885,7 +20773,7 @@ ApplicationWindow {
     FolderDialog {
         id: splitFolderDialog
         title: "选择要在右侧显示的文件夹"
-        onAccepted: newTaskRec.enterSplit([selectedFolder.toString()])
+        onAccepted: newTaskRec.handleMiddleDrop([selectedFolder.toString()])
     }
 
 
@@ -20997,7 +20885,7 @@ ApplicationWindow {
         running: splitAutoOpen !== undefined && String(splitAutoOpen).length > 0
         interval: 1200
         onTriggered: {
-            newTaskRec.enterSplit([String(splitAutoOpen)])
+            newTaskRec.handleMiddleDrop([String(splitAutoOpen)])
             if (splitAutoSelect !== undefined && String(splitAutoSelect).length > 0) {
                 newTaskRec.splitSelection = String(splitAutoSelect).split(";")
                 // 诊断：MEDCLAW_SPLIT_REFERENCE=1 时自动点一次「在对话框中引用」
