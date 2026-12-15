@@ -168,15 +168,31 @@ static void configureQtWebEngineRuntime(const char *executablePath)
 
     // Qt Quick 和 Qt WebEngine 必须落在同一个 GPU 后端上，否则 WebEngine 的
     // GPU 进程给不出共享纹理（"Compositor returned null texture"），页面纯白。
-    // 默认两边都走 D3D11：Quick 用 RHI D3D11，WebEngine 用 ANGLE/D3D11。
-    // 这也是 Chrome 在 Windows 上走的同一条路——Cornerstone 的 WebGL 在原生
-    // 桌面 OpenGL 下会画成黑图（2026-11-21 现场：dims/相机都正常，像素全黑），
-    // 在 ANGLE/D3D11 下正常。
-    // MEDCLAW_WEBENGINE_GL=desktop → 两边一起退回桌面 OpenGL（排障用）
+    // 2026-11-21 曾在部分机器上看到桌面 OpenGL 画成黑图（dims/相机都正常、
+    // 像素全黑），因此当时把 D3D11 定为默认。但 2026-12-10 在 Intel 核显 +
+    // ANGLE/D3D11 上复测：512×512×304 的体数据超过 D3D11 纹理上限，3D 必挂，
+    // 且同进程后续页面全部拿不到 WebGL；同一份数据在桌面 GL 下 MPR 正常且不再
+    // 丢上下文。现在把桌面 GL 改为默认，遇到黑图/白页用
+    // MEDCLAW_WEBENGINE_GL=angle 切回 ANGLE/D3D11。
+    // MEDCLAW_WEBENGINE_GL=desktop → 两边一起用桌面 OpenGL（当前默认）
+    // MEDCLAW_WEBENGINE_GL=angle   → 两边一起用 ANGLE/D3D11
     // MEDCLAW_SOFTWARE_OPENGL=1    → 两边一起走 Qt 自带 Mesa 软件渲染
     const bool hardwareGpu = qEnvironmentVariableIntValue("MEDCLAW_SOFTWARE_OPENGL") != 1;
     const QByteArray glBackend = qgetenv("MEDCLAW_WEBENGINE_GL").trimmed().toLower();
+#ifdef Q_OS_WIN
+    // Windows 默认桌面 OpenGL：Intel 核显 + ANGLE/D3D11 上，512×512×304 这类
+    // 体数据的纹理（*32F 约 318MB）会超过 D3D11 的单资源上限，驱动直接重置
+    // 上下文，表现为 3D 报「WebGL2 上下文不可用」，同进程后续页面全部拿不到
+    // WebGL。桌面 OpenGL 没有这条限制（2026-12-10 实测：同一份 512 数据在
+    // 桌面 GL 下 MPR 正常、不再丢上下文）。
+    // 个别机器桌面 GL 会画成黑图/白页，用 MEDCLAW_WEBENGINE_GL=angle 切回
+    // ANGLE/D3D11（两边一起切，避免 Qt Quick 与 WebEngine 后端不一致）。
+    const bool desktopGl = !hardwareGpu
+        || glBackend.isEmpty()
+        || glBackend == QByteArray("desktop");
+#else
     const bool desktopGl = !hardwareGpu || glBackend == QByteArray("desktop");
+#endif
 #ifdef Q_OS_WIN
     if (desktopGl) {
         qputenv("QT_OPENGL", hardwareGpu ? "desktop" : "software");
@@ -223,18 +239,18 @@ static void configureQtWebEngineRuntime(const char *executablePath)
     appendChromiumFlag(flags, "--enable-webgl");
 #ifdef Q_OS_WIN
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    // Qt6.8 是 Chromium 122。默认跟 Quick 一起走 D3D11：WebEngine 明确指定
-    // ANGLE/D3D11（Chrome 在 Windows 上也是这条），Cornerstone 的 WebGL 才能
-    // 正常出图；两边后端不一致时 GPU 进程拿不到共享纹理：
+    // Qt6.8 是 Chromium 122。Qt Quick 与 WebEngine 必须用同一族后端，否则 GPU
+    // 进程拿不到共享纹理：
     //   Compositor returned null texture
     // 表现就是文件树/阅片台/聊天这些 WebEngine 页面一片纯白，但 DOM 还活着、
     // 能点能勾选（2026-11-21 现场）。
-    // 退桌面 OpenGL（MEDCLAW_WEBENGINE_GL=desktop）时，Quick 也一起退（见上），
-    // 否则同样会纯白；那条老路径在部分机器上还会丢共享上下文：
+    // 现在两边一起走桌面 OpenGL（--use-gl=desktop）；切 ANGLE/D3D11 时 Quick 也
+    // 一起切（见上）。桌面 GL 历史上有机器会黑图/丢共享上下文：
     //   gl_context_wgl.cc: Unable to make gl context current
     //   shared_context_state: Failed to make current since context is marked as lost
-    // MEDCLAW_WEBENGINE_GL=angle   → --use-gl=angle（默认）
-    // MEDCLAW_WEBENGINE_GL=desktop → --use-gl=desktop
+    // 遇到这些用 MEDCLAW_WEBENGINE_GL=angle 回 D3D11。
+    // MEDCLAW_WEBENGINE_GL=desktop → --use-gl=desktop（当前默认）
+    // MEDCLAW_WEBENGINE_GL=angle   → --use-gl=angle
     // MEDCLAW_WEBENGINE_ANGLE=d3d11|gl|vulkan 单独指定 ANGLE 后端
     QByteArray angleBackend = qgetenv("MEDCLAW_WEBENGINE_ANGLE").trimmed();
     if (desktopGl) {
