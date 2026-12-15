@@ -2922,7 +2922,10 @@ ApplicationWindow {
     Rectangle{
         id: leftContainer
         enabled: window.userSessionReady
+        // 阅片台全屏：左侧导航让位（全屏窗口里再留一条窄栏会浪费影像区）
+        visible: !newTaskRec.splitReaderFullscreen
         width: !window.userSessionReady ? 0
+               : newTaskRec.splitReaderFullscreen ? 0
                : sidebarResizeHandle.resizing ? sidebarResizeHandle.resizeWidth
                : window.sidebarExpanded ? Math.min(window.preferredSidebarWidth, window.maximumSidebarWidth) : 68
         height: parent.height
@@ -4040,10 +4043,12 @@ ApplicationWindow {
         bottomRightRadius: roundedCorners ? window.windowCornerRadius : 0
         Rectangle{
             id: rightTopPanel
+            // 阅片台全屏时不显示自绘标题栏，把 56px 也让给影像
+            visible: !newTaskRec.splitReaderFullscreen
+            height: newTaskRec.splitReaderFullscreen ? 0 : 56
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            height: 56
             color: "transparent"
 
             Rectangle {
@@ -4385,13 +4390,19 @@ ApplicationWindow {
                 // 并排视图总开关：改 false 可以整套停用（代码保留），
                 // 拖文件夹 / Ctrl+Shift+W / 自动收起左侧导航都跟着一起失效。
                 readonly property bool splitViewEnabled: true
+                // 阅片台全屏：窗口切全屏，对话列 / 左侧导航 / 顶栏全部让位，
+                // 中栏（阅片台）铺满窗口。由页面工具栏的「全屏」按钮通过
+                // ViewerWebView 的 medviewFullscreenRequested 触发。
+                property bool splitReaderFullscreen: false
                 // 对话区和文件工作区各保留最小宽度，窗口过窄时优先保证对话区可用。
                 property real preferredSplitChatWidth: Math.max(0, workspaceSettings.splitChatWidth)
                 readonly property real minimumSplitChatWidth: Math.min(320, width)
                 readonly property real maximumSplitChatWidth: Math.max(minimumSplitChatWidth, width - 300)
-                readonly property real splitChatWidth: Math.max(minimumSplitChatWidth,
-                    Math.min(maximumSplitChatWidth, preferredSplitChatWidth > 0
-                             ? preferredSplitChatWidth : Math.min(480, Math.round(width * 0.38))))
+                readonly property real splitChatWidth: splitReaderFullscreen
+                    ? 0
+                    : Math.max(minimumSplitChatWidth,
+                        Math.min(maximumSplitChatWidth, preferredSplitChatWidth > 0
+                                 ? preferredSplitChatWidth : Math.min(480, Math.round(width * 0.38))))
                 readonly property int splitArtifactsWidth: Math.max(260, Math.min(360, Math.round(width * 0.2)))
                 property bool splitMiddleCollapsed: false
                 readonly property real splitFilesWidth: splitMiddleCollapsed
@@ -4657,10 +4668,49 @@ ApplicationWindow {
                     artifactSidebarVisible = true
                 }
 
+                /// 阅片台全屏开关：窗口切全屏 + 收起对话列 / 左侧导航。
+                /// 退出时按进入前的窗口状态还原（最大化还回最大化，普通窗口回到原尺寸）。
+                /// 注意：这里别直接引用 tabOfficeLoader——它声明在阅片台 Loader 的
+                /// 局部作用域里（Delegate/内联组件），从 newTaskRec 里访问会抛
+                /// ReferenceError（2026-12-11 实测：全屏布局已经切了、窗口却没全屏）。
+                /// 页面状态回写放在 Loader 旁边的 Connections 里做。
+                function setReaderFullscreen(on) {
+                    var next = on === true
+                    if (splitReaderFullscreen === next)
+                        return
+                    splitReaderFullscreen = next
+                    if (next) {
+                        splitMiddleCollapsed = false
+                        if (!window.windowMaximized)
+                            window.rememberWindowedGeometry()
+                        window.showFullScreen()
+                    } else if (window.windowMaximized) {
+                        window.showMaximized()
+                    } else {
+                        var target = window.windowedGeometry
+                        window.showNormal()
+                        if (target.width > 0 && target.height > 0) {
+                            window.x = target.x
+                            window.y = target.y
+                            window.width = target.width
+                            window.height = target.height
+                        }
+                    }
+                }
+
+                onSplitMiddleTabChanged: {
+                    if (splitMiddleTab !== "reader" && splitReaderFullscreen)
+                        setReaderFullscreen(false)
+                }
+
                 /// 对话栏右缘那个常驻开关：没工作区就开一个，有就收起 / 展开中栏
                 function toggleSplitMiddleColumn() {
                     if (!splitViewEnabled)
                         return
+                    if (splitReaderFullscreen) {
+                        setReaderFullscreen(false)
+                        return
+                    }
                     if (!splitMode) {
                         enterSplitWorkspace()
                         return
@@ -4703,6 +4753,8 @@ ApplicationWindow {
                 }
 
                 function exitSplit() {
+                    if (splitReaderFullscreen)
+                        setReaderFullscreen(false)
                     splitMode = false
                     splitRoots = []
                     splitSelection = []
@@ -6875,6 +6927,7 @@ ApplicationWindow {
                     id: chatWebView
                     visible: newTaskRec.hasMessages && !newTaskRec.sessionHistoryLoading
                              && !newTaskRec.sessionHistoryError
+                             && !newTaskRec.splitReaderFullscreen
                     anchors.top: splitMiddleRestoreButton.visible ? splitMiddleRestoreButton.bottom : parent.top
                     anchors.topMargin: splitMiddleRestoreButton.visible ? 8 : 16
                     anchors.bottom: chatInputContainer.top
@@ -7024,9 +7077,12 @@ ApplicationWindow {
                     // chatInputSurface 是 chatInputContainer 的子项，跨层级不能用 anchors，
                     // 这里按坐标换算。底边取整个输入容器的底部：模型选择器那一行在容器里、
                     // 输入框外，只贴输入框底边会把那一条露在卡片下面。
+                    // 高度至少铺满整个输入容器：卡片内容少的时候（单选项问题）只按内容算
+                    // 会短一截，输入框顶部的 placeholder 会从卡片上方露出来。
                     x: chatInputContainer.x
                     y: chatInputContainer.y + chatInputContainer.height - height
                     width: chatInputContainer.width
+                    height: Math.max(implicitHeight, chatInputContainer.height)
                     z: 30
                     questions: newTaskRec.pendingQuestions
                     onAnswered: function(id, answer) {
@@ -7046,8 +7102,10 @@ ApplicationWindow {
                 Rectangle {
                     id: splitMiddleRestoreButton
 
-                    // 常驻开关：没开工作区就开一个，开着就收起 / 展开中间栏
+                    // 常驻开关：没开工作区就开一个，开着就收起 / 展开中间栏。
+                    // 阅片台全屏时对话列已经让位，这个按钮一并隐藏。
                     visible: newTaskRec.splitViewEnabled
+                             && !newTaskRec.splitReaderFullscreen
                     z: 20
                     width: 28
                     height: 28
@@ -7093,6 +7151,7 @@ ApplicationWindow {
                 MouseArea {
                     id: splitResizeHandle
                     visible: newTaskRec.splitMode && !newTaskRec.splitMiddleCollapsed
+                             && !newTaskRec.splitReaderFullscreen
                     x: splitFilesPanel.x - width / 2
                     width: 10
                     anchors.top: parent.top
@@ -7172,7 +7231,10 @@ ApplicationWindow {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.top: parent.top
-                        height: 52
+                        // 阅片台全屏时连「输入文件 / 阅片台 / 产物」标签栏一起收掉，
+                        // 影像直接顶到屏幕最上沿（下面几个 Item 都锚在它 bottom 上）。
+                        visible: !newTaskRec.splitReaderFullscreen
+                        height: newTaskRec.splitReaderFullscreen ? 0 : 52
 
                         Row {
                             id: splitMiddleTabs
@@ -8698,9 +8760,32 @@ ApplicationWindow {
                                     }
                                 }
 
+                                // 宿主侧退出全屏（切 tab / 退出工作区）时把状态回写到页面；
+                                // 页面自己发起的切换这里是幂等的。放在 Loader 这个作用域里
+                                // 才能引用 tabOfficeLoader。
+                                Connections {
+                                    target: newTaskRec
+                                    function onSplitReaderFullscreenChanged() {
+                                        if (tabOfficeLoader.item
+                                                && typeof tabOfficeLoader.item.setFullscreen === "function")
+                                            tabOfficeLoader.item.setFullscreen(newTaskRec.splitReaderFullscreen)
+                                    }
+                                }
+
                                 Connections {
                                     target: tabOfficeLoader.item
                                     ignoreUnknownSignals: true
+                                    // 阅片台页面里的「全屏」按钮：窗口与宿主布局一起切
+                                    function onViewerFullscreenRequested(fullscreen) {
+                                        newTaskRec.setReaderFullscreen(fullscreen)
+                                    }
+                                    function onViewerLoaded() {
+                                        // 页面加载完再把宿主当前的全屏状态回写一次
+                                        if (newTaskRec.splitReaderFullscreen)
+                                            Qt.callLater(function() {
+                                                tabOfficeLoader.item.setFullscreen(true)
+                                            })
+                                    }
                                     function onDocumentSaved(filePath) {
                                         newTaskRec.rebuildSessionArtifacts()
                                         // 自己保存也会改 mtime，重取基线，别把自己的写当成"外部改动"
@@ -9716,6 +9801,7 @@ ApplicationWindow {
 
                 Rectangle{
                     id: chatInputContainer
+                    visible: !newTaskRec.splitReaderFullscreen
                     readonly property int defaultTextInputHeight: 66
                     readonly property int maxTextInputHeight: 220
                     readonly property int currentTextInputHeight: Math.min(maxTextInputHeight,
@@ -9758,13 +9844,19 @@ ApplicationWindow {
                         border.width: 1
                         radius: 20
                         z: 1
+                        // 提问卡盖在输入区上时把输入框整块让出来，否则卡片上沿会
+                        // 露出输入框的边框和 placeholder（PromptComposer 是 WebEngine，
+                        // 文字不一定跟着 QML 的 z 走，直接藏掉最稳）
+                        visible: !askUserCard.visible
                     }
 
                     Column{
+                        id: chatInputContent
                         anchors.fill: chatInputSurface
                         padding: 12
                         spacing: 8
                         z: 2
+                        visible: !askUserCard.visible
 
                         PromptComposer {
                             id: textInputArea
@@ -11863,6 +11955,8 @@ ApplicationWindow {
                         radius: 22
                         color: Theme.surfaceSelectedAlt
                         z: 0
+                        // 同 chatInputSurface：提问卡显示时让位
+                        visible: !askUserCard.visible
                         Row {
                             id: composerSettingsRow
                             anchors.left: parent.left

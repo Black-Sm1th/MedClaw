@@ -44,7 +44,7 @@ struct ChatMessage
     QVariantList questionOptions; ///< [{label, description, recommended}]
     bool questionMulti = false;
     bool questionAllowText = true;
-    QString questionStatus;  ///< pending | submitted | answered | skipped | timeout | aborted | error
+    QString questionStatus;  ///< pending | submitted | answered | skipped | timeout | aborted | error | invalid | unavailable
     QString questionAnswer;  ///< 用户答案的展示文本
 };
 

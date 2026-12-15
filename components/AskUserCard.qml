@@ -182,22 +182,31 @@ Item {
         spacing: 8
 
         // ── 标题行：问题文本 + 翻页 + 关闭 ──
+        // 问题文本按内容换行（问题经常是一整段说明，单行省略会把关键条件吃掉），
+        // 标题行高度随文本增长；翻页/关闭固定在首行高度上，不跟着往下走。
         Item {
             width: parent.width
-            height: 32
+            height: Math.max(32, titleText.implicitHeight)
 
             Text {
+                id: titleText
+
                 anchors.left: parent.left
                 anchors.right: pagerRow.left
                 anchors.rightMargin: 10
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
                 text: root.activeQuestion ? String(root.activeQuestion.questionText || "") : ""
                 color: Theme.textPrimary
                 font.family: "Alibaba PuHuiTi 3.0"
                 font.pixelSize: 16
                 font.weight: Font.Medium
+                // 中文没有空格，用 WrapAtWordBoundaryOrAnywhere 才能正常断行；
+                // 超过 3 行仍然省略，避免超长问题把卡片撑出屏幕。
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                maximumLineCount: 3
                 elide: Text.ElideRight
-                wrapMode: Text.NoWrap
+                verticalAlignment: Text.AlignVCenter
             }
 
             Row {
@@ -205,7 +214,8 @@ Item {
 
                 anchors.right: closeButton.left
                 anchors.rightMargin: 4
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 4
                 spacing: 2
                 visible: root.questions.length > 1
 
@@ -285,7 +295,7 @@ Item {
                 id: closeButton
 
                 anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.top: parent.top
                 width: 32
                 height: 32
                 radius: 8

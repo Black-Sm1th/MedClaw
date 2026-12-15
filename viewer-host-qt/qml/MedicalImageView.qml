@@ -11,6 +11,8 @@ Item {
     property string filePath: ""
     property string mode: "view"
     property string viewerSource: ""
+    /// 宿主当前是否处于阅片台全屏（新文件加载后要重新回写给页面）
+    property bool fullscreenActive: false
     readonly property bool busy: viewerSource.length > 0
     readonly property bool saving: false
     readonly property string lastError: viewerHost.lastError
@@ -25,6 +27,18 @@ Item {
     signal seriesPicked(string path)
     /// 顶部序列缩略图条上的 × ：把这一项从阅片列表里移除（不动磁盘文件）
     signal seriesRemoveRequested(string path)
+    /// 查看器要求进入 / 退出全屏
+    signal viewerFullscreenRequested(bool fullscreen)
+
+    /// 宿主把全屏状态回写给页面（页面按钮图标 / 内联面板跟着切）
+    function setFullscreen(on) {
+        fullscreenActive = on === true
+        if (!busy || !viewer)
+            return
+        viewer.runJavaScript(
+            "window.__medclawSetFullscreen && window.__medclawSetFullscreen("
+            + (on ? "true" : "false") + ");")
+    }
 
     function open(path, requestedMode) {
         var target = String(path || filePath)
@@ -290,6 +304,7 @@ Item {
 
         onMedviewPicked: function(path) { root.seriesPicked(path) }
         onMedviewRemoveRequested: function(path) { root.seriesRemoveRequested(path) }
+        onMedviewFullscreenRequested: function(fullscreen) { root.viewerFullscreenRequested(fullscreen) }
 
         onViewerLoaded: {
             root.viewerLoaded()
@@ -301,6 +316,9 @@ Item {
             })
             // 页面每次加载都会重置 DOM，缩略图条要在加载后重新下发
             Qt.callLater(root.applySeriesStrip)
+            // 全屏状态下打开下一个文件：页面重新加载会丢掉全屏样式，补一次
+            if (root.fullscreenActive)
+                Qt.callLater(function() { root.setFullscreen(true) })
             Qt.callLater(fitViewport)
             fitTimer.interval = 250
             fitTimer.restart()

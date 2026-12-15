@@ -941,6 +941,25 @@ body[data-stack-fallback] #viewportGrid[data-layout="single"] #container-3d {
   min-width: 32px;
 }
 
+.d3-controls .d3-label {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.d3-controls select.mode-select {
+  background: rgba(20, 23, 26, 0.9);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  font-size: 11px;
+  height: 26px;
+  padding: 0 6px;
+  outline: none;
+  cursor: pointer;
+}
+
+
 #container-3d.volume3d-ready .viewport-element canvas {
   opacity: 1;
 }
@@ -1296,3 +1315,56 @@ body[data-stack-fallback] #viewportGrid[data-layout="single"] #container-3d {
 }
 .strip-item:hover .strip-del, .strip-item.active .strip-del { opacity: 1; }
 .strip-del:hover { color: #fff; background: #b4322f; border-color: #b4322f; }
+
+/* ---- 对比层（第二份体数据半透明叠加）---- */
+.compare-panel { margin: 8px 10px 0; }
+.compare-panel-head { display: flex; align-items: center; justify-content: space-between; }
+.compare-badge {
+  font-size: 10px; color: #7fd1ff; border: 1px solid #27aae1;
+  border-radius: 999px; padding: 0 6px; margin-left: 6px; font-weight: 400;
+}
+.compare-empty {
+  margin: 6px 0 8px; padding: 8px; border: 1px dashed #262b30; border-radius: 8px;
+  color: #8a939c; font-size: 11px; line-height: 1.5;
+}
+.compare-card {
+  border: 1px solid #27aae1; border-radius: 8px; padding: 8px;
+  background: #0e2734; margin: 6px 0 8px;
+}
+.compare-card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.compare-name {
+  flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #d7dde3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.compare-row {
+  display: flex; align-items: center; gap: 6px; font-size: 11px;
+  color: #8a939c; margin-top: 4px;
+}
+.compare-row input[type=range] { flex: 1; min-width: 0; }
+.compare-row b { color: #d7dde3; font-weight: 500; min-width: 34px; text-align: right; }
+.strip-cmp {
+  position: absolute; right: 6px; bottom: 6px; font-size: 10px; color: #8fb7cf;
+  border: 1px solid #2c3d4a; border-radius: 4px; padding: 0 4px;
+  opacity: 0; transition: opacity .15s;
+}
+.strip-item:hover .strip-cmp { opacity: 1; }
+.strip-cmp:hover { color: #fff; background: #1f6f8f; border-color: #1f6f8f; }
+
+/* ===== 全屏显示 =====
+   页面只留工具栏 + 视口 + 底部播放条；宿主同时把应用窗口切到全屏、
+   收起对话列，所以这里用 !important 盖住宿主 index.html 里的内联样式。 */
+body.medclaw-fullscreen .topbar,
+body.medclaw-fullscreen .series-strip,
+body.medclaw-fullscreen .left,
+body.medclaw-fullscreen .right {
+  display: none !important;
+}
+body.medclaw-fullscreen .viewport-area {
+  padding: 8px 8px 6px !important;
+}
+body.medclaw-fullscreen #viewportGrid {
+  gap: 6px;
+}
+body.medclaw-fullscreen .toolbar-wrap {
+  margin-bottom: 6px !important;
+}

@@ -130,17 +130,29 @@ const BLEND_MODES = {
   average:   Enums.BlendModes.AVERAGE_INTENSITY_BLEND,
 };
 
+// 3D 体渲染外观预设（对应 Cornerstone/VTK 自带的 3D Slicer 预设表，
+// 名称就是 vtkVolumeProperty preset 名）。下拉框只列出这里登记过的项。
 const VOLUME_RENDERING_PRESETS = {
   'CT-AAA2': { label: '真实人体', defaultOpacityShift: -280 },
+  'CT-AAA': { label: '经典人体', defaultOpacityShift: -280 },
   'CT-Soft-Tissue': { label: '软组织', defaultOpacityShift: -120 },
   'CT-Bone': { label: '骨骼', defaultOpacityShift: 0 },
+  'CT-Bones': { label: '骨骼（强化）', defaultOpacityShift: 0 },
   'CT-Muscle': { label: '肌肉', defaultOpacityShift: 0 },
+  'CT-Fat': { label: '脂肪', defaultOpacityShift: 0 },
   'CT-Lung': { label: '肺部', defaultOpacityShift: 0 },
+  'CT-Air': { label: '空气', defaultOpacityShift: 0 },
   'CT-Chest-Vessels': { label: '胸部血管', defaultOpacityShift: 0 },
+  'CT-Chest-Contrast-Enhanced': { label: '胸部增强', defaultOpacityShift: 0 },
   'CT-Pulmonary-Arteries': { label: '肺动脉', defaultOpacityShift: 0 },
   'CT-Coronary-Arteries-2': { label: '冠状动脉', defaultOpacityShift: 0 },
   'CT-Cardiac': { label: '心脏', defaultOpacityShift: 0 },
+  'CT-Liver-Vasculature': { label: '肝脏血管', defaultOpacityShift: 0 },
+  'CT-MIP': { label: '最大密度投影', defaultOpacityShift: 0 },
   'MR-Default': { label: 'MR 默认', defaultOpacityShift: 0 },
+  'MR-Angio': { label: 'MR 血管', defaultOpacityShift: 0 },
+  'MR-T2-Brain': { label: 'MR T2 脑', defaultOpacityShift: 0 },
+  'DTI-FA-Brain': { label: 'DTI FA 脑', defaultOpacityShift: 0 },
 };
 
 // ============================================================
@@ -154,6 +166,15 @@ let activeVolumeOpacityShift = 0;
 let hasData = false;
 let currentVolume = null;
 let currentVolumeId = null;
+// ---- 对比层：第二份同空间体数据（配准前后 / 多序列）----
+let compareEntries = [];       // 宿主 manifest 或文件选择里除主序列外的体数据
+let compareVolumeId = null;
+let compareVolume = null;
+let compareVisible = true;
+let compareOpacity = 0.45;
+let compareSourceName = '';
+const COMPARE_ACTOR_UID = 'medclawCompareVolume';
+const COMPARE_VIEWPORT_IDS = [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL];
 let toolsRegistered = false;
 let currentNiftiObjectUrl = null;
 let currentNiftiScaling = { slope: 1, intercept: 0, corrected: false };
@@ -191,8 +212,10 @@ let diagnosticPanel = null;
 let diagnosticMessage = null;
 let volumeShiftInput = null;
 let volumeShiftValue = null;
+let volumePresetSelect = null;
 let btnReset = null;
 let btnCrosshairs = null;
+let btnFullscreen = null;
 let currentSliceInfos = [];
 let currentStudyMeta = {};
 let currentDicomTags = [];
@@ -330,8 +353,10 @@ function bindDom(root) {
   diagnosticMessage = q('#diagnosticMessage');
   volumeShiftInput = q('#volumeShift');
   volumeShiftValue = q('#volumeShiftValue');
+  volumePresetSelect = q('#volumePreset');
   btnReset = q('#btnReset');
   btnCrosshairs = q('#btnCrosshairs');
+  btnFullscreen = q('#btnFullscreen');
 }
 
 function formatDicomName(value) {
@@ -964,12 +989,31 @@ function focusVolume3DOnWorld(world) {
   }
 }
 
+let sourcePreviewLastAt = 0;
+let sourcePreviewTimer = 0;
+
 function scheduleSourcePreview() {
   if (maskOverlayRaf) return;
   maskOverlayRaf = requestAnimationFrame(() => {
     maskOverlayRaf = 0;
-    updateSourcePreview();
     drawMaskOverlay();
+    // 原图预览是从 WebGL canvas 整块拷到 2D canvas（会强制 GPU 同步），
+    // 窗宽窗位 / 缩放拖动时每帧都拷会把阅片台拖慢。这里限制到 ~7fps，
+    // 并用一个尾部定时器保证最后一次拖动结束后预览不会停在旧画面。
+    const now = performance.now();
+    const wait = 140 - (now - sourcePreviewLastAt);
+    if (wait <= 0) {
+      sourcePreviewLastAt = now;
+      updateSourcePreview();
+      return;
+    }
+    if (!sourcePreviewTimer) {
+      sourcePreviewTimer = setTimeout(() => {
+        sourcePreviewTimer = 0;
+        sourcePreviewLastAt = performance.now();
+        updateSourcePreview();
+      }, wait);
+    }
   });
 }
 
@@ -980,15 +1024,10 @@ function scheduleMaskOverlay() {
 function updateSourcePreview() {
   const canvas = document.getElementById('sourcePreview');
   const wrap = document.querySelector('.source-preview-wrap');
+  // 左栏隐藏（全屏显示 / 窄窗口）时整块预览没人看，别再做 WebGL → 2D 拷贝
+  if (!canvas || !wrap || wrap.offsetParent === null) return;
   const canvases = Array.from(document.querySelectorAll('#viewport-axial canvas'));
-  const axial = canvases.find((el) => {
-    try {
-      return el.getContext('2d') && el.width > 1 && el.height > 1;
-    } catch {
-      return false;
-    }
-  }) || canvases.find((el) => el.width > 1 && el.height > 1);
-  if (!canvas || !wrap) return;
+  const axial = canvases.find((el) => el.width > 1 && el.height > 1);
   if (!axial || axial.width < 2 || axial.height < 2) {
     wrap.classList.remove('has-image');
     return;
@@ -997,6 +1036,7 @@ function updateSourcePreview() {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const rect = wrap.getBoundingClientRect();
+  if (rect.width < 8 || rect.height < 8) return;
   const cssW = Math.max(1, Math.round(rect.width));
   const cssH = Math.max(1, Math.round(rect.height));
   if (canvas.width !== cssW) canvas.width = cssW;
@@ -1117,51 +1157,88 @@ function planeSliceIjk(viewport, plane) {
   return clampIndex(fallback, nx);
 }
 
-function clearOverlayCanvas(canvas) {
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+const overlaySignatureByCanvas = new WeakMap();
+
+function overlayColorSignature() {
+  let signature = `${selectedMaskId == null ? '' : selectedMaskId};`;
+  currentMasks.forEach((mask) => {
+    signature += `${mask.id}:${mask.label}:${mask.visible ? 1 : 0}:${mask.color || ''}:`
+      + `${mask.opacity == null ? '' : mask.opacity};`;
+  });
+  return signature;
+}
+
+function overlayLabelmapSignature() {
+  if (!currentLabelmap?.labels || !(currentLabelmap.nx > 0)) return '';
+  return `${currentLabelmap.nx}x${currentLabelmap.ny}x${currentLabelmap.nz}:`
+    + `${currentLabelmap.labels.length}:${currentLabelmap.source || ''}`;
+}
+
+function overlayCameraVector(value) {
+  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return '';
+  return Array.from(value).map((n) => Number(n).toFixed(3)).join(',');
+}
+
+/**
+ * 覆盖层是否真的需要重画。窗宽窗位（VOI）变化不影响几何位置，
+ * 但每次 VOI_MODIFIED 都会走到这里；没有这个签名，拖 W/L 时每帧都要
+ * 把三个视口按像素重采样一遍，是阅片台卡顿的主因。
+ */
+function overlaySignature(plane, canvas, viewport) {
+  if (!viewport) return '';
+  const camera = viewport.getCamera?.() || {};
+  return [
+    plane,
+    canvas.width,
+    canvas.height,
+    currentSliceIndex(viewport),
+    overlayLabelmapSignature(),
+    overlayColorSignature(),
+    overlayCameraVector(camera.position),
+    overlayCameraVector(camera.focalPoint),
+    Number.isFinite(camera.parallelScale) ? camera.parallelScale.toFixed(4) : '',
+  ].join('|');
 }
 
 function drawMaskOverlay() {
   const planes = overlayCanvases();
-  planes.forEach(({ canvas, host }) => {
-    if (!canvas || !host) return;
+  const colors = hasData && currentMasks.length ? organColorMap() : new Map();
+  planes.forEach(({ plane, canvas, host, viewportId }) => {
+    if (!canvas || !host || !host.isConnected) return;
+    // 单层图布局里的冠/矢视口是 display:none，别在隐藏视口上做逐像素重绘
+    if (host.offsetParent === null) return;
     const rect = host.getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width));
     const cssH = Math.max(1, Math.round(rect.height));
+    if (cssW < 4 || cssH < 4) return;
     if (canvas.width !== cssW) canvas.width = cssW;
     if (canvas.height !== cssH) canvas.height = cssH;
-    clearOverlayCanvas(canvas);
-  });
-  if (!hasData || !currentMasks.length) return;
-  const colors = organColorMap();
-  if (!colors.size) return;
-
-  if (currentLabelmap?.labels && currentLabelmap.nx > 0) {
-    planes.forEach(({ canvas, viewportId }) => {
-      if (!canvas) return;
-      const viewport = renderingEngine?.getViewport?.(viewportId);
-      const ctx = canvas.getContext('2d');
-      if (!ctx || !viewport) return;
+    const viewport = renderingEngine?.getViewport?.(viewportId);
+    const signature = overlaySignature(plane, canvas, viewport);
+    if (overlaySignatureByCanvas.get(canvas) === signature) return;
+    overlaySignatureByCanvas.set(canvas, signature);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!colors.size || !viewport) return;
+    if (currentLabelmap?.labels && currentLabelmap.nx > 0) {
       drawLabelmapOnViewport(ctx, canvas, viewport, colors);
-    });
-    return;
-  }
+      return;
+    }
+    if (plane !== 'axial') return;
+    drawMaskMarkers(ctx, canvas);
+  });
+}
 
-  const axialCanvas = planes[0].canvas;
+function drawMaskMarkers(ctx, canvas) {
   const axial = getAxialViewport();
   const sliceIndex = currentSliceIndex(axial);
-  if (!axialCanvas) return;
-  const ctx = axialCanvas.getContext('2d');
-  if (!ctx) return;
   currentMasks.forEach((mask) => {
-    if (!maskOnCurrentSlice(mask, sliceIndex)) return;
-    const pt = ijkToOverlay(mask, axialCanvas);
+    if (!mask.visible || !maskOnCurrentSlice(mask, sliceIndex)) return;
+    const pt = ijkToOverlay(mask, canvas);
     if (!pt) return;
     const selected = mask.id === selectedMaskId;
-    const radius = Math.max(10, Math.min(axialCanvas.width, axialCanvas.height) * 0.035);
+    const radius = Math.max(10, Math.min(canvas.width, canvas.height) * 0.035);
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
     ctx.fillStyle = rgbCss(mask.color, selected ? 0.28 : 0.18);
@@ -1214,14 +1291,25 @@ function drawLabelmapOnViewport(ctx, canvas, viewport, colors) {
   const djY = (downIjk[1] - originIjk[1]) / Math.max(1, height - 1);
   const dkY = (downIjk[2] - originIjk[2]) / Math.max(1, height - 1);
   const { nx, ny, nz, labels } = currentLabelmap;
-  const image = ctx.createImageData(width, height);
+  // 覆盖层是半透明的分割色块，没必要按 1:1 像素采样。视口越大步长越大，
+  // 大屏全屏时最多 3px 一格，逐像素矩阵换算的耗时可降到 1/9。
+  const area = width * height;
+  const step = area > 1600000 ? 3 : area > 700000 ? 2 : 1;
+  let image = canvas.__medclawOverlayImage;
+  if (!image || image.width !== width || image.height !== height) {
+    image = ctx.createImageData(width, height);
+    canvas.__medclawOverlayImage = image;
+  } else {
+    image.data.fill(0);
+  }
   const pixels = image.data;
   let painted = false;
-  for (let y = 0; y < height; y += 1) {
+  for (let y = 0; y < height; y += step) {
     const i0 = originIjk[0] + diY * y;
     const j0 = originIjk[1] + djY * y;
     const k0 = originIjk[2] + dkY * y;
-    for (let x = 0; x < width; x += 1) {
+    const yEnd = Math.min(height, y + step);
+    for (let x = 0; x < width; x += step) {
       const i = Math.round(i0 + diX * x);
       const j = Math.round(j0 + djX * x);
       const k = Math.round(k0 + dkX * x);
@@ -1230,11 +1318,20 @@ function drawLabelmapOnViewport(ctx, canvas, viewport, colors) {
       if (!id) continue;
       const entry = colors.get(id);
       if (!entry) continue;
-      const p = (y * width + x) * 4;
-      pixels[p] = entry.rgb[0];
-      pixels[p + 1] = entry.rgb[1];
-      pixels[p + 2] = entry.rgb[2];
-      pixels[p + 3] = Math.round((entry.selected ? Math.max(entry.opacity, 0.72) : entry.opacity) * 150);
+      const alpha = Math.round(
+        (entry.selected ? Math.max(entry.opacity, 0.72) : entry.opacity) * 150
+      );
+      const xEnd = Math.min(width, x + step);
+      for (let yy = y; yy < yEnd; yy += 1) {
+        let p = (yy * width + x) * 4;
+        for (let xx = x; xx < xEnd; xx += 1) {
+          pixels[p] = entry.rgb[0];
+          pixels[p + 1] = entry.rgb[1];
+          pixels[p + 2] = entry.rgb[2];
+          pixels[p + 3] = alpha;
+          p += 4;
+        }
+      }
       painted = true;
     }
   }
@@ -1962,6 +2059,7 @@ function bindViewportHudEvents() {
       const range = event?.detail?.range || event?.detail?.voiRange;
       if (range?.lower != null && range?.upper != null) {
         lastVoiRange = range;
+        syncMprVoiRange(viewportId, range);
       }
       scheduleHudRefresh();
     };
@@ -1970,6 +2068,17 @@ function bindViewportHudEvents() {
     trackListener(el, Enums.Events.IMAGE_RENDERED, () => scheduleHudRefresh());
     trackListener(el, Enums.Events.VOLUME_NEW_IMAGE, () => scheduleHudRefresh());
   });
+}
+
+// 拖动 W/L 时 VOI_MODIFIED 每帧都会来一次，HUD 里的片数 / 缩放其实没变。
+// 直接写 innerHTML 会触发无谓的 DOM 重建和排版，这里只写变化的那几块。
+const hudHtmlCache = new Map();
+
+function setHudInnerHtml(element, key, html) {
+  if (!element) return;
+  if (hudHtmlCache.get(key) === html) return;
+  hudHtmlCache.set(key, html);
+  element.innerHTML = html;
 }
 
 function refreshHud() {
@@ -2008,26 +2117,27 @@ function refreshHud() {
   const corBr = document.getElementById('hudCorBr');
   const sagBr = document.getElementById('hudSagBr');
   const wcLine = ww != null && wl != null ? `W: ${ww} &nbsp;C: ${wl}` : 'W: — &nbsp;C: —';
-  if (axBl) axBl.innerHTML = `Image: <b>${sliceIndex + 1} / ${sliceCount}</b><br>${wcLine}`;
-  if (axBr) axBr.innerHTML = `${zoomText}${size ? `<br>${size}` : ''}`;
+  setHudInnerHtml(axBl, 'axBl', `Image: <b>${sliceIndex + 1} / ${sliceCount}</b><br>${wcLine}`);
+  setHudInnerHtml(axBr, 'axBr', `${zoomText}${size ? `<br>${size}` : ''}`);
   const cor = renderingEngine?.getViewport?.(VIEWPORT_IDS.CORONAL);
   const sag = renderingEngine?.getViewport?.(VIEWPORT_IDS.SAGITTAL);
   if (corBl && cor) {
     const corVoi = readViewportVoi(cor) || voi;
     const corWc = corVoi ? `W: ${corVoi.width} &nbsp;C: ${corVoi.center}` : wcLine;
     const corInfo = getDisplaySliceInfo(cor);
-    corBl.innerHTML = `Slice: <b>${corInfo.index} / ${corInfo.count}</b><br>${corWc}`;
+    setHudInnerHtml(corBl, 'corBl', `Slice: <b>${corInfo.index} / ${corInfo.count}</b><br>${corWc}`);
   }
   if (sagBl && sag) {
     const sagVoi = readViewportVoi(sag) || voi;
     const sagWc = sagVoi ? `W: ${sagVoi.width} &nbsp;C: ${sagVoi.center}` : wcLine;
     const sagInfo = getDisplaySliceInfo(sag);
-    sagBl.innerHTML = `Slice: <b>${sagInfo.index} / ${sagInfo.count}</b><br>${sagWc}`;
+    setHudInnerHtml(sagBl, 'sagBl', `Slice: <b>${sagInfo.index} / ${sagInfo.count}</b><br>${sagWc}`);
   }
   if (corBr) corBr.textContent = size;
   if (sagBr) sagBr.textContent = size;
   if (statusLeft) {
-    statusLeft.innerHTML = `Image <b>${sliceIndex + 1} / ${sliceCount}</b>`;
+    const statusHtml = `Image <b>${sliceIndex + 1} / ${sliceCount}</b>`;
+    if (statusLeft.innerHTML !== statusHtml) statusLeft.innerHTML = statusHtml;
   }
 
   scheduleSourcePreview();
@@ -2293,7 +2403,7 @@ async function applyViewerLayout(layout) {
     currentViewerLayout = next;
     await waitAnimationFrames(2);
     try {
-      renderingEngine.resize(true, false);
+      resizeEngineIfNeeded(true);
     } catch {
       /* ignore */
     }
@@ -2353,6 +2463,65 @@ function setViewerLayout(layout) {
   Promise.resolve().then(() => installToolBindingSelfHeal());
   applyViewerLayout(layout);
   return normalizeViewerLayout(layout);
+}
+
+// ============================================================
+// 全屏显示
+// ------------------------------------------------------------
+// 页面先把自己的顶栏 / 左栏（原图 + Mask）/ 右栏（DICOM Tags）收起来，
+// 再通过 MEDCLAW_MEDVIEW 消息让宿主把应用窗口切到全屏并隐藏对话列。
+// 退出全屏（按钮 / Esc）走同一条链路。
+// ============================================================
+const VIEWER_FULLSCREEN_CLASS = 'medclaw-fullscreen';
+
+function isViewerFullscreen() {
+  return document.body?.classList?.contains(VIEWER_FULLSCREEN_CLASS) === true;
+}
+
+function updateFullscreenButton(on) {
+  const button = btnFullscreen || document.getElementById('btnFullscreen');
+  if (!button) return;
+  button.classList.toggle('active', on);
+  button.title = on ? '退出全屏 (Esc)' : '全屏显示';
+  const tip = button.querySelector('.tip');
+  if (tip) tip.textContent = on ? '退出全屏' : '全屏显示';
+  const enter = button.querySelector('.fs-enter');
+  const exit = button.querySelector('.fs-exit');
+  if (enter) enter.style.display = on ? 'none' : '';
+  if (exit) exit.style.display = on ? '' : 'none';
+}
+
+function setViewerFullscreen(on, options = {}) {
+  const next = !!on;
+  if (!document.body) return next;
+  if (isViewerFullscreen() === next) {
+    updateFullscreenButton(next);
+    return next;
+  }
+  document.body.classList.toggle(VIEWER_FULLSCREEN_CLASS, next);
+  updateFullscreenButton(next);
+  if (!options.silent) {
+    try {
+      console.log('MEDCLAW_MEDVIEW:' + JSON.stringify({ type: 'fullscreen', on: next }));
+    } catch {
+      /* ignore */
+    }
+  }
+  // 视口尺寸变了：重算一次 canvas 并重新适配相机
+  requestAnimationFrame(() => {
+    try {
+      renderingEngine?.resize?.(true, false);
+    } catch {
+      /* ignore */
+    }
+    scheduleFitViewport();
+    scheduleMaskOverlay();
+  });
+  return next;
+}
+
+function toggleViewerFullscreen() {
+  return setViewerFullscreen(!isViewerFullscreen());
 }
 
 function waitAnimationFrames(count = 2) {
@@ -2419,7 +2588,7 @@ async function ensureMprVolumes() {
     try {
       await setVolumesForViewports(
         renderingEngine,
-        [{ volumeId: currentVolumeId }],
+        volumeInputsFor(currentVolumeId),
         [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL]
       );
     } catch (error) {
@@ -2462,7 +2631,7 @@ async function ensureMprVolumes() {
     try {
       await setVolumesForViewports(
         renderingEngine,
-        [{ volumeId: currentVolumeId }],
+        volumeInputsFor(currentVolumeId),
         [VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL]
       );
     } catch (error) {
@@ -3105,7 +3274,7 @@ async function recoverMprRendering(reason = '') {
     }
     await setVolumesForViewports(
       renderingEngine,
-      [{ volumeId: currentVolumeId }],
+      volumeInputsFor(currentVolumeId),
       mprVolumesReady ? [...MPR_VIEWPORT_IDS] : [VIEWPORT_IDS.AXIAL]
     );
     applyPresetToVolumeViewports(activePreset);
@@ -4847,7 +5016,7 @@ async function displayVolumeOnAxial(volumeId, options = {}) {
     Enums.OrientationAxis.AXIAL,
     Enums.RenderBackends.GPU
   );
-  await setVolumesForViewports(renderingEngine, [{ volumeId }], [VIEWPORT_IDS.AXIAL]);
+  await setVolumesForViewports(renderingEngine, volumeInputsFor(volumeId), [VIEWPORT_IDS.AXIAL]);
   applyPresetToVolumeViewports(activePreset);
   try {
     renderingEngine.getViewport(VIEWPORT_IDS.AXIAL)?.resetCamera?.({
@@ -4872,6 +5041,232 @@ async function displayVolumeOnAxial(volumeId, options = {}) {
   updatePrimaryViewLabel();
   scheduleFitViewport();
   scheduleMaskOverlay();
+}
+
+
+// ============================================================
+// 对比层：把第二份同空间体数据作为半透明叠加挂到 MPR 三个视口
+// ------------------------------------------------------------
+// 用于「配准前后 / T1 vs T2」这类同网格对比：主序列保持原样，第二份体数据
+// 作为一个额外的 volume actor 挂进同一组视口，靠 actor opacity 混合。
+// 只有维度一致（同一空间、同一网格）才允许叠加，避免把不同检查糊在一起。
+// ============================================================
+function compareActive() {
+  return !!(compareVolumeId && compareVisible);
+}
+
+function compareVolumeInput() {
+  return { volumeId: compareVolumeId, actorUID: COMPARE_ACTOR_UID };
+}
+
+/** 2D MPR 的叠加透明度走体渲染的 scalar opacity（transfer function），
+ *  vtkVolume 的 actor opacity 在体渲染里不生效。 */
+function applyCompareOpacityToViewports() {
+  COMPARE_VIEWPORT_IDS.forEach((viewportId) => {
+    const viewport = renderingEngine?.getViewport?.(viewportId);
+    if (!viewport || isStackViewport(viewport) || !compareVolumeId) return;
+    try {
+      viewport.setProperties?.(
+        { colormap: { opacity: compareOpacity } },
+        compareVolumeId
+      );
+    } catch (error) {
+      console.warn('[MedViewer] 对比层透明度设置失败:', error);
+    }
+  });
+}
+
+function volumeInputsFor(primaryId) {
+  const inputs = [{ volumeId: primaryId || currentVolumeId }];
+  if (compareActive()) inputs.push(compareVolumeInput());
+  return inputs;
+}
+
+async function mountVolumeInputs(viewportIds) {
+  if (!renderingEngine || !currentVolumeId) return;
+  const ids = (viewportIds || []).filter((id) => {
+    const viewport = renderingEngine.getViewport(id);
+    return viewport && !isStackViewport(viewport);
+  });
+  if (!ids.length) return;
+  await setVolumesForViewports(renderingEngine, volumeInputsFor(currentVolumeId), ids);
+  applyPresetToVolumeViewports(activePreset);
+  if (compareActive()) applyCompareOpacityToViewports();
+  safeRenderViewports(ids);
+}
+
+async function loadCompareVolume(file) {
+  if (!file) throw new Error('对比序列为空');
+  const hostUrl = isMgzFile(file) ? '' : niftiFileUrl(file);
+  let objectUrl = hostUrl;
+  if (objectUrl && /^https?:/i.test(objectUrl)) {
+    try {
+      objectUrl = await fetchVolumeObjectUrl(objectUrl);
+    } catch (error) {
+      console.warn('[MedViewer] 对比序列预取失败，回退直连:', error?.message || error);
+      objectUrl = hostUrl;
+    }
+  }
+  if (!objectUrl) objectUrl = await createLocalNiftiUrl(file);
+  if (!objectUrl) throw new Error('对比序列地址无效');
+
+  setStatus(`正在读取对比序列: ${file.name || ''}...`);
+  const imageIds = await createNiftiImageIdsAndCacheMetadata({ url: objectUrl });
+  if (!imageIds?.length) throw new Error('对比序列没有可显示的切片');
+  const volumeId = `${VOLUME_ID_PREFIX}_CMP_${Date.now()}`;
+  const volume = await volumeLoader.createAndCacheVolume(volumeId, { imageIds });
+  volume.autoRenderOnLoad = false;
+  if (!volume.loadStatus) volume.loadStatus = {};
+  volume.load?.();
+  await waitForVolumeReady(volume);
+
+  const primaryDims = currentVolume?.dimensions;
+  const compareDims = volume?.dimensions;
+  if (primaryDims && compareDims
+      && (primaryDims[0] !== compareDims[0]
+        || primaryDims[1] !== compareDims[1]
+        || primaryDims[2] !== compareDims[2])) {
+    throw new Error(
+      `对比序列尺寸 ${compareDims.join('x')} 与主序列 ${primaryDims.join('x')} 不一致，`
+      + '需先配准到同一网格'
+    );
+  }
+
+  compareVolumeId = volumeId;
+  compareVolume = volume;
+  compareSourceName = String(file.name || '对比序列');
+  compareVisible = true;
+  return true;
+}
+
+async function enableCompare(file, { silent = false } = {}) {
+  try {
+    await loadCompareVolume(file);
+    await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
+    renderComparePanel();
+    if (!silent) {
+      setStatus(
+        `已叠加对比序列: ${compareSourceName}（透明度 ${Math.round(compareOpacity * 100)}%）`,
+        'success'
+      );
+    }
+    return true;
+  } catch (error) {
+    console.warn('[MedViewer] 对比序列加载失败:', error);
+    compareVolumeId = null;
+    compareVolume = null;
+    compareSourceName = '';
+    renderComparePanel();
+    if (!silent) setStatus(`对比序列加载失败：${error?.message || error}`, 'error');
+    return false;
+  }
+}
+
+async function setCompareVisible(on) {
+  compareVisible = !!on;
+  await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
+  renderComparePanel();
+}
+
+function setCompareOpacity(value) {
+  compareOpacity = Math.max(0.05, Math.min(0.95, Number(value) || 0.45));
+  applyCompareOpacityToViewports();
+  COMPARE_VIEWPORT_IDS.forEach((viewportId) => {
+    renderingEngine?.getViewport?.(viewportId)?.render?.();
+  });
+  renderComparePanel();
+}
+
+async function clearCompare() {
+  const removed = compareSourceName;
+  compareVolumeId = null;
+  compareVolume = null;
+  compareSourceName = '';
+  renderComparePanel();
+  await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
+  if (removed) setStatus(`已关闭对比层: ${removed}`, 'success');
+}
+
+function findCompareEntry(path) {
+  const base = String(path || '').split(/[\\/]/).pop().toLowerCase();
+  if (!base) return null;
+  return compareEntries.find((file) => {
+    const name = String(file.name || '');
+    return name.toLowerCase() === base && !isNiftiMaskName(name);
+  }) || compareEntries.find((file) => {
+    const name = String(file.name || '').toLowerCase();
+    return name && base.endsWith(name) && !isNiftiMaskName(name);
+  }) || null;
+}
+
+async function fuseSeriesByPath(path) {
+  const entry = findCompareEntry(path);
+  if (!entry) {
+    setStatus('这个序列不在当前会话里，先打开主序列再点叠加', 'error');
+    return false;
+  }
+  if (entry.name && entry.name === compareSourceName) {
+    await clearCompare();
+    return true;
+  }
+  return enableCompare(entry);
+}
+
+function ensureComparePanel() {
+  if (typeof document === 'undefined' || document.getElementById('compareCard')) return;
+  const left = document.querySelector('.main .left');
+  if (!left) return;
+  const titles = Array.prototype.slice.call(left.querySelectorAll('.panel-title'));
+  const maskTitle = titles.find((el) => String(el.textContent || '').indexOf('Mask') >= 0);
+  if (!maskTitle) return;
+  const panel = document.createElement('div');
+  panel.className = 'compare-panel';
+  panel.id = 'comparePanel';
+  panel.innerHTML =
+    '<div class="compare-panel-head">'
+    + '<span class="panel-title">对比层 <span class="compare-badge" id="compareBadge" hidden>叠加中</span></span>'
+    + '</div>'
+    + '<div class="compare-empty" id="compareEmpty">把配准后的第二份序列拖进窗口（或一次拖入两张），也可让智能体 add 进来；同网格才会融合</div>'
+    + '<div class="compare-card" id="compareCard" hidden>'
+    + '  <div class="compare-card-head">'
+    + '    <span class="compare-name" id="compareName"></span>'
+    + '    <span class="strip-del" id="compareRemove" role="button" title="关闭对比层">×</span>'
+    + '  </div>'
+    + '  <label class="compare-row"><input type="checkbox" id="compareVisible" checked> 显示对比层</label>'
+    + '  <label class="compare-row"><span>透明度</span>'
+    + '    <input type="range" id="compareOpacity" min="5" max="95" step="5" value="45">'
+    + '    <b id="compareOpacityValue">45%</b></label>'
+    + '</div>';
+  maskTitle.parentNode.insertBefore(panel, maskTitle);
+
+  panel.querySelector('#compareVisible')?.addEventListener('change', (event) => {
+    setCompareVisible(!!event.target.checked);
+  });
+  panel.querySelector('#compareOpacity')?.addEventListener('input', (event) => {
+    setCompareOpacity(Number(event.target.value) / 100);
+  });
+  panel.querySelector('#compareRemove')?.addEventListener('click', () => clearCompare());
+}
+
+function renderComparePanel() {
+  ensureComparePanel();
+  const card = document.getElementById('compareCard');
+  if (!card) return;
+  const on = !!compareVolumeId;
+  card.hidden = !on;
+  const empty = document.getElementById('compareEmpty');
+  if (empty) empty.hidden = on;
+  const badge = document.getElementById('compareBadge');
+  if (badge) badge.hidden = !on;
+  if (!on) return;
+  const name = document.getElementById('compareName');
+  if (name) name.textContent = compareSourceName;
+  const vis = document.getElementById('compareVisible');
+  if (vis) vis.checked = compareVisible;
+  const op = document.getElementById('compareOpacity');
+  if (op) op.value = String(Math.round(compareOpacity * 100));
+  const opv = document.getElementById('compareOpacityValue');
+  if (opv) opv.textContent = `${Math.round(compareOpacity * 100)}%`;
 }
 
 async function loadNpyFile(file) {
@@ -5238,10 +5633,26 @@ function resetVolumeViewportCameras() {
   });
 }
 
+let lastEngineResizeKey = '';
+
+/**
+ * renderingEngine.resize 会重建离屏 canvas / 重新分配 GPU 纹理，代价不低。
+ * 窗口尺寸没变时（例如只是重新适配相机）没必要每帧都 resize。
+ */
+function resizeEngineIfNeeded(force = false) {
+  if (!renderingEngine) return;
+  const grid = document.getElementById('viewportGrid');
+  const dpr = Number(window.devicePixelRatio) || 1;
+  const key = `${currentViewerLayout}|${grid?.clientWidth || 0}x${grid?.clientHeight || 0}@${dpr}`;
+  if (!force && key === lastEngineResizeKey) return;
+  lastEngineResizeKey = key;
+  renderingEngine.resize(true, false);
+}
+
 function fitEnabledViewports() {
   if (!renderingEngine) return;
   try {
-    renderingEngine.resize(true, false);
+    resizeEngineIfNeeded();
   } catch (error) {
     console.warn('fit resize 失败:', error);
     if (isWebGlRenderError(error)) {
@@ -5298,6 +5709,57 @@ async function waitForMprCameras(timeoutMs = 3000) {
   return areMprCamerasReady();
 }
 
+// ============================================================
+// 三视图窗宽窗位同步
+// ------------------------------------------------------------
+// Cornerstone 的 VOI 是逐视口的：在冠/矢上拖 W/L 只改那一个视口。
+// 阅片时三个视图必须用同一组窗宽窗位，所以把源视口的范围广播给另外两个。
+// setProperties 会同步触发目标视口的 VOI_MODIFIED，用 guard 防止来回递归。
+// ============================================================
+let voiSyncGuard = false;
+let pendingVoiSyncViews = new Set();
+let voiSyncRenderRaf = 0;
+
+// 一次拖动可能在同一帧里来好几个 VOI_MODIFIED。目标视口只补一次渲染，
+// 避免拖动 W/L 时一帧渲染三遍。
+function scheduleVoiSyncRender(viewportIds) {
+  viewportIds.forEach((viewportId) => pendingVoiSyncViews.add(viewportId));
+  if (voiSyncRenderRaf) return;
+  voiSyncRenderRaf = requestAnimationFrame(() => {
+    voiSyncRenderRaf = 0;
+    const ids = Array.from(pendingVoiSyncViews);
+    pendingVoiSyncViews.clear();
+    if (ids.length) safeRenderViewports(ids);
+  });
+}
+
+function syncMprVoiRange(sourceViewportId, range) {
+  if (voiSyncGuard || !renderingEngine) return;
+  if (!range || range.lower == null || range.upper == null) return;
+  const targets = [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL]
+    .filter((viewportId) => viewportId !== sourceViewportId);
+  const changed = [];
+  voiSyncGuard = true;
+  try {
+    targets.forEach((viewportId) => {
+      const viewport = renderingEngine.getViewport?.(viewportId);
+      if (!viewport?.setProperties) return;
+      try {
+        viewport.setProperties(
+          { voiRange: { lower: range.lower, upper: range.upper } },
+          currentVolumeId || undefined
+        );
+        changed.push(viewportId);
+      } catch (error) {
+        console.warn('同步窗宽窗位失败:', viewportId, error);
+      }
+    });
+  } finally {
+    voiSyncGuard = false;
+  }
+  if (changed.length) scheduleVoiSyncRender(changed);
+}
+
 function applyPresetToVolumeViewports(presetName) {
   if (!renderingEngine || !currentVolumeId) return;
 
@@ -5308,13 +5770,19 @@ function applyPresetToVolumeViewports(presetName) {
     console.info('非 CT 动态范围，使用自动窗宽窗位:', resolved.scalar, resolved.label);
   }
 
-  [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL].forEach((viewportId) => {
-    const viewport = renderingEngine.getViewport(viewportId);
-    viewport?.setProperties?.({
-      voiRange,
-      interpolationType: Enums.InterpolationType.LINEAR,
-    }, currentVolumeId);
-  });
+  // 预设本来就三视图一起设，关掉同步广播，省掉两轮 setProperties + render
+  voiSyncGuard = true;
+  try {
+    [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL].forEach((viewportId) => {
+      const viewport = renderingEngine.getViewport(viewportId);
+      viewport?.setProperties?.({
+        voiRange,
+        interpolationType: Enums.InterpolationType.LINEAR,
+      }, currentVolumeId);
+    });
+  } finally {
+    voiSyncGuard = false;
+  }
   return resolved;
 }
 
@@ -5468,6 +5936,27 @@ function setVolumeOpacityShift(value, announce = true, options = {}) {
   }
 }
 
+function syncVolumePresetSelect() {
+  if (!volumePresetSelect) return;
+  if (VOLUME_RENDERING_PRESETS[activeVolumeRenderingPreset])
+    volumePresetSelect.value = activeVolumeRenderingPreset;
+}
+
+/// 3D 外观下拉框。四视图里的 3D 视口是点击后才挂载的，所以先把选择记到
+/// activeVolumeRenderingPreset，等 setupVolume3DViewport 挂完会按它应用。
+function setVolumeRenderingPresetFromUi(name) {
+  const presetConfig = VOLUME_RENDERING_PRESETS[name];
+  if (!presetConfig) return;
+  activeVolumeRenderingPreset = name;
+  syncVolumePresetSelect();
+  const viewport3D = renderingEngine?.getViewport?.(VIEWPORT_IDS.D3);
+  if (!hasData || !renderingEngine || !volume3DEnabled || !viewport3D) {
+    setStatus(`3D 外观：${presetConfig.label}（切到「MPR + 3D」后生效）`);
+    return;
+  }
+  applyVolumeRenderingPreset(name, true);
+}
+
 async function applyVolumeRenderingPreset(
   presetName,
   announce = true,
@@ -5484,6 +5973,7 @@ async function applyVolumeRenderingPreset(
 
   try {
     activeVolumeRenderingPreset = presetName;
+    syncVolumePresetSelect();
     const volumeIdForPreset = options.volumeId || currentVolumeId;
     const useNpyTf = isLocalNpyVolume();
     if (!useNpyTf)
@@ -5822,6 +6312,7 @@ async function loadFromHostEntries(entries) {
     const { images: volumeImages, masks: volumeMasks } = splitNiftiFiles(files);
     const volumeFile = volumeImages[0] || volumeMasks[0];
     if (!volumeFile) throw new Error('没有可显示的原图或分割文件');
+    compareEntries = volumeImages.filter((file) => file !== volumeFile);
     await loadVolumeFile(volumeFile);
     const extraMasks = volumeMasks.filter((file) => file !== volumeFile);
     const maskFiles = extraMasks.length ? extraMasks : (isNiftiMaskFile(volumeFile) ? [volumeFile] : []);
@@ -5840,6 +6331,11 @@ async function loadFromHostEntries(entries) {
         );
       scheduleMaskOverlay();
     }
+    if (compareEntries.length) {
+      // 配准后的序列常常与底图同名不同后缀；先试第一份，尺寸不一致会自动放弃
+      void enableCompare(compareEntries[0], { silent: true });
+    }
+    renderComparePanel();
     return;
   }
   const cacheManager = cornerstoneDICOMImageLoader.wadouri.dataSetCacheManager;
@@ -5921,6 +6417,7 @@ async function handleFileSelect(event) {
       if (!volumeFile) {
         throw new Error('没有可显示的原图或分割文件');
       }
+      compareEntries = volumeImages.filter((file) => file !== volumeFile);
       await loadVolumeFile(volumeFile);
       const maskFiles = volumeMasks.filter((file) => file !== volumeFile);
       const extraMasks = maskFiles.length ? maskFiles : (isNiftiMaskFile(volumeFile) ? [volumeFile] : []);
@@ -5932,6 +6429,8 @@ async function handleFileSelect(event) {
         else
           setStatus('已加载原图，但未找到非零器官 ID', 'error');
       }
+      if (compareEntries.length) void enableCompare(compareEntries[0], { silent: true });
+      renderComparePanel();
       return;
     }
 
@@ -5982,18 +6481,24 @@ function bindEvents() {
       if (preset && PRESETS[preset]) applyPresetToViewports(preset);
     });
   });
-  const windowPreset = document.getElementById('windowPreset');
-  if (windowPreset) {
-    trackListener(windowPreset, 'change', () => {
-      const preset = windowPreset.value;
-      if (preset && PRESETS[preset]) applyPresetToViewports(preset);
-    });
-  }
 
   trackListener(volumeShiftInput, 'input', (e) => setVolumeOpacityShift(e.target.value, false));
   trackListener(volumeShiftInput, 'change', (e) => setVolumeOpacityShift(e.target.value));
+  if (volumePresetSelect) {
+    trackListener(volumePresetSelect, 'change', () =>
+      setVolumeRenderingPresetFromUi(volumePresetSelect.value));
+  }
 
   trackListener(btnReset, 'click', resetViews);
+
+  if (btnFullscreen) {
+    trackListener(btnFullscreen, 'click', toggleViewerFullscreen);
+  }
+  trackListener(document, 'keydown', (event) => {
+    if (event.key !== 'Escape' || !isViewerFullscreen()) return;
+    event.preventDefault();
+    setViewerFullscreen(false);
+  });
 
   const toolbarRoot = (rootEl && rootEl.querySelector?.('#toolbar')) || document.getElementById('toolbar');
   toolbarRoot?.querySelectorAll?.('[data-tool]')?.forEach((btn) => {
@@ -6141,8 +6646,30 @@ function bindEvents() {
     const next = layout || document.getElementById('viewportGrid')?.getAttribute('data-layout') || 'single';
     applyViewerLayout(next).then(() => scheduleFitViewport());
   };
+  window.__medclawToggleFullscreen = toggleViewerFullscreen;
+  window.__medclawSetFullscreen = (on) => setViewerFullscreen(!!on, { silent: true });
+  window.__medclawIsFullscreen = isViewerFullscreen;
+  window.__medclawSetVolumePreset = (name) => {
+    setVolumeRenderingPresetFromUi(String(name || ''));
+    return activeVolumeRenderingPreset;
+  };
   window.__medclawFitViewport = fitEnabledViewports;
   window.__medclawResumeInteraction = () => resumeInteraction('host');
+  window.__medclawSetCompare = (spec = {}) => {
+    if (spec.visible !== undefined) setCompareVisible(!!spec.visible);
+    if (spec.opacity !== undefined) setCompareOpacity(Number(spec.opacity));
+    return { ok: true, visible: compareVisible, opacity: compareOpacity, name: compareSourceName };
+  };
+  window.__medclawFuseSeries = (path) => {
+    void fuseSeriesByPath(path);
+    return { ok: true };
+  };
+  // 序列条用：只有当前会话 manifest 里真有这份体数据时才显示「叠加」
+  window.__medclawCanFuseSeries = (path) => !!findCompareEntry(path);
+  window.__medclawClearCompare = () => {
+    void clearCompare();
+    return { ok: true };
+  };
   window.__medclawSetOverlay = (spec) => {
     setMaskItems(spec);
     return currentMasks.length;
@@ -6369,6 +6896,7 @@ async function main() {
   // 独立页面：把 DOM 控件绑到 document（SDK mount 路径会传入容器 root）
   rootEl = document.body;
   installSeriesStrip();
+  ensureComparePanel();
   installRedirectBridge();
   bindDom(rootEl);
   setStatus('正在初始化 Cornerstone3D...');

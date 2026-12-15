@@ -23,21 +23,17 @@ for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
 const html = fs.readFileSync(htmlPath, 'utf8');
 if (!/bundle\.[a-z0-9]+\.js/i.test(html)) throw new Error('Host bundle reference missing');
 fs.writeFileSync(htmlPath, html.replace(/bundle\.[a-z0-9]+\.js/gi, bundle));
-const patchedHtml = fs.readFileSync(htmlPath, 'utf8');
-const controlsStart = patchedHtml.indexOf('<div class="d3-controls">');
-if (controlsStart >= 0) {
-  const controlsEnd = patchedHtml.indexOf('</div>', controlsStart);
-  if (controlsEnd > controlsStart) {
-    const next = `${patchedHtml.slice(0, controlsStart)}<div class="d3-controls"><input id="volumeShift" type="range" min="-1000" max="1000" step="10" value="-280" title="原始 3D 密度"/><output id="volumeShiftValue" for="volumeShift">-280</output></div>${patchedHtml.slice(controlsEnd + 6)}`;
-    fs.writeFileSync(htmlPath, next);
-  }
-}
+// 不再重写 <div class="d3-controls">：宿主 index.html 里已经有 3D 外观下拉框
+// 和密度滑杆，写死一份会把下拉框冲掉（2026-12-11）。
 // 构建目录里的 viewer-web 是客户端实际从磁盘读的那份，一并同步，
 // 否则改了仓库里的 dist，跑起来的 exe 还是旧页面。
 const releases = [
   path.resolve(__dirname, '../qt6_8_3-Release/release/viewer-web/cornerstone3d'),
   path.resolve(__dirname, '../build/Desktop_Qt_6_8_3_MSVC2022_64bit_Release/release/viewer-web/cornerstone3d'),
   path.resolve(__dirname, '../build/Desktop_Qt_6_8_3_MSVC2022_64bit_Debug/debug/viewer-web/cornerstone3d'),
+  // 本机实际构建/安装的目录（deploy 之前漏了这两个，导致改了页面却还是旧 bundle）
+  path.resolve(__dirname, '../build/qt6_8_3-Release/release/viewer-web/cornerstone3d'),
+  path.resolve('D:/workspace/AetherStudy/client/viewer-web/dist/cornerstone3d'),
 ];
 const synced = releases.filter((dir) => {
   if (!fs.existsSync(dir)) return false;

@@ -129,6 +129,51 @@ static QString formatQuestionAnswer(const QJsonValue &value)
     return value.toVariant().toString();
 }
 
+// ask_user 也可能根本没跑到插件就被工具参数校验拦下，工具结果是一段纯文本，
+// 例如 "Validation failed for tool \"ask_user\": - options: must be array"。
+// 这种结果不是用户的回答：按 answered 显示成「已回答」会让人以为自己的选择被采纳了。
+static QString questionErrorText(const QString &content)
+{
+    const QString trimmed = content.trimmed();
+    const int newline = trimmed.indexOf(QLatin1Char('\n'));
+    QString first = newline >= 0 ? trimmed.left(newline) : trimmed;
+    first = first.trimmed();
+    if (first.size() > 160)
+        first = first.left(160) + QStringLiteral("…");
+    return first;
+}
+
+static void applyQuestionResultContent(const QString &content, QString *status, QString *answer)
+{
+    QString parsedStatus = QStringLiteral("answered");
+    QString parsedAnswer = content;
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(content.toUtf8(), &parseError);
+    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
+        const QJsonObject object = document.object();
+        const QString reported = object.value(QStringLiteral("status")).toString();
+        if (!reported.isEmpty())
+            parsedStatus = reported;
+        parsedAnswer = formatQuestionAnswer(object.value(QStringLiteral("answer")));
+    } else {
+        // 没走完提问流程：既不是 answered，也不是用户主动跳过。
+        parsedStatus = QStringLiteral("invalid");
+        parsedAnswer = questionErrorText(content);
+    }
+    if (parsedStatus == QLatin1String("skipped") && parsedAnswer.isEmpty())
+        parsedAnswer = QStringLiteral("已跳过");
+    if (parsedStatus == QLatin1String("timeout") && parsedAnswer.isEmpty())
+        parsedAnswer = QStringLiteral("等待超时");
+    if (parsedStatus == QLatin1String("aborted") && parsedAnswer.isEmpty())
+        parsedAnswer = QStringLiteral("已取消");
+    if (parsedAnswer.isEmpty())
+        parsedAnswer = content;
+    if (status)
+        *status = parsedStatus;
+    if (answer)
+        *answer = parsedAnswer;
+}
+
 ChatModel::ChatModel(QObject *parent)
     : QAbstractListModel(parent)
 {
@@ -631,25 +676,9 @@ void ChatModel::resolveQuestion(const QString &toolCallId,
 void ChatModel::resolveQuestionFromContent(const QString &toolCallId,
                                            const QString &content)
 {
-    QString status = QStringLiteral("answered");
-    QString answer = content;
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(content.toUtf8(), &parseError);
-    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
-        const QJsonObject object = document.object();
-        const QString reported = object.value(QStringLiteral("status")).toString();
-        if (!reported.isEmpty())
-            status = reported;
-        answer = formatQuestionAnswer(object.value(QStringLiteral("answer")));
-    }
-    if (status == QLatin1String("skipped") && answer.isEmpty())
-        answer = QStringLiteral("已跳过");
-    if (status == QLatin1String("timeout") && answer.isEmpty())
-        answer = QStringLiteral("等待超时");
-    if (status == QLatin1String("aborted") && answer.isEmpty())
-        answer = QStringLiteral("已取消");
-    if (answer.isEmpty())
-        answer = content;
+    QString status;
+    QString answer;
+    applyQuestionResultContent(content, &status, &answer);
     resolveQuestion(toolCallId, status, answer);
 }
 
@@ -1038,27 +1067,9 @@ void ChatModel::loadHistory(const QVariantList &messages)
                         || m_messages[i].questionId != toolCallId) {
                         continue;
                     }
-                    QString status = QStringLiteral("answered");
-                    QString answer = content;
-                    QJsonParseError parseError;
-                    const QJsonDocument document =
-                        QJsonDocument::fromJson(content.toUtf8(), &parseError);
-                    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
-                        const QJsonObject object = document.object();
-                        const QString reported =
-                            object.value(QStringLiteral("status")).toString();
-                        if (!reported.isEmpty())
-                            status = reported;
-                        answer = formatQuestionAnswer(object.value(QStringLiteral("answer")));
-                    }
-                    if (status == QLatin1String("skipped") && answer.isEmpty())
-                        answer = QStringLiteral("已跳过");
-                    if (status == QLatin1String("timeout") && answer.isEmpty())
-                        answer = QStringLiteral("等待超时");
-                    if (status == QLatin1String("aborted") && answer.isEmpty())
-                        answer = QStringLiteral("已取消");
-                    if (answer.isEmpty())
-                        answer = content;
+                    QString status;
+                    QString answer;
+                    applyQuestionResultContent(content, &status, &answer);
                     m_messages[i].questionStatus = status;
                     m_messages[i].questionAnswer = answer;
                     mergedQuestion = true;

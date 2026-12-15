@@ -14,6 +14,8 @@ WebEngineView {
     signal medviewPicked(string path)
     /// 查看器内部缩略图条上的 × ：要求把这一项从阅片列表里移除（不动磁盘文件）
     signal medviewRemoveRequested(string path)
+    /// 查看器要求进入 / 退出全屏（窗口全屏 + 宿主布局一起切）
+    signal medviewFullscreenRequested(bool fullscreen)
     property var popupViews: []
     property int currentPopupTab: -1
 
@@ -193,6 +195,8 @@ WebEngineView {
                     viewer.medviewPicked(String(payload.path || ""))
                 else if (payload && payload.type === "remove")
                     viewer.medviewRemoveRequested(String(payload.path || ""))
+                else if (payload && payload.type === "fullscreen")
+                    viewer.medviewFullscreenRequested(payload.on === true)
             } catch (error) {
                 console.log("[ViewerWeb] bad medview payload", message)
             }

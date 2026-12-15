@@ -64,6 +64,27 @@ function buildItem(entry, activePath) {
   });
   item.appendChild(del);
 
+  const canFuse = typeof window !== 'undefined'
+    && typeof window.__medclawCanFuseSeries === 'function'
+    && window.__medclawCanFuseSeries(path);
+  if (path !== activePath && canFuse) {
+    const cmp = document.createElement('span');
+    cmp.className = 'strip-cmp';
+    cmp.title = '叠加到当前影像（对比层）';
+    cmp.textContent = '叠加';
+    cmp.setAttribute('role', 'button');
+    cmp.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof window !== 'undefined' && typeof window.__medclawFuseSeries === 'function') {
+        window.__medclawFuseSeries(path);
+      } else {
+        postToHost({ type: 'fuse', path });
+      }
+    });
+    item.appendChild(cmp);
+  }
+
   item.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();

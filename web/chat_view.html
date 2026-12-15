@@ -1625,8 +1625,18 @@
         } else if (status === 'error') {
           resultLabel = '提交失败';
           resultClass += ' err';
-        } else {
+        } else if (status === 'invalid') {
+          // 工具参数校验失败等「提问没送达」的情况，不能显示成已回答。
+          resultLabel = '提问未送达';
+          resultClass += ' err';
+        } else if (status === 'unavailable') {
+          resultLabel = '当前环境不支持提问';
+          resultClass += ' warn';
+        } else if (status === 'answered') {
           resultClass += ' ok';
+        } else {
+          resultLabel = '已结束';
+          resultClass += ' warn';
         }
         return '<div class="' + resultClass + '" data-row="' + index + '">'
           + escapeHtml(resultLabel)
