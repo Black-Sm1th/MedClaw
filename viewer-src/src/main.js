@@ -4,7 +4,7 @@
 // 对外：CornerstoneViewer.mount(el, options) → 实例 API
 // ============================================================
 
-import './style.css';
+import viewerCss from './style.css';
 
 // 必须在创建任何 VTK 实例之前安装（见下方 installVtkWebGlPatch）：
 // 修复 getContext()===null 时 new Proxy(null) 导致的
@@ -50,7 +50,19 @@ import {
   init as niftiInit,
 } from '@cornerstonejs/nifti-volume-loader';
 import { buildViewerShell, hasViewerShell } from './ui-shell.js';
-import { installSeriesStrip } from './series-strip.js';
+
+// Normal pages already have this stylesheet before first paint. Keep the
+// standalone bundle usable when embedded in a shell without our HTML head.
+if (!document.getElementById('medclaw-viewer-css')) {
+  const style = document.createElement('style');
+  style.id = 'medclaw-viewer-css';
+  style.textContent = viewerCss;
+  document.head.appendChild(style);
+}
+import { installSeriesStrip, refreshSeriesStrip } from './series-strip.js';
+import { createDisplayLayers } from './display-layers.js';
+import { inverse, niftiToLps, planeGeometry, referenceCorrection } from './layer-sampling.js';
+import { VOLUME_PRESETS, VOLUME_PRESET_MAP, DEFAULT_VOLUME_PRESET } from './volume-presets.js';
 import * as NiftiReader from 'nifti-reader-js';
 // Mask 3D 面绘制：等值面提取 + 表面平滑
 import { createMaskSurfaceLayer } from './mask-surface.js';
@@ -130,29 +142,20 @@ const BLEND_MODES = {
   average:   Enums.BlendModes.AVERAGE_INTENSITY_BLEND,
 };
 
-// 3D 体渲染外观预设（对应 Cornerstone/VTK 自带的 3D Slicer 预设表，
-// 名称就是 vtkVolumeProperty preset 名）。下拉框只列出这里登记过的项。
-const VOLUME_RENDERING_PRESETS = {
-  'CT-AAA2': { label: '真实人体', defaultOpacityShift: -280 },
-  'CT-AAA': { label: '经典人体', defaultOpacityShift: -280 },
-  'CT-Soft-Tissue': { label: '软组织', defaultOpacityShift: -120 },
-  'CT-Bone': { label: '骨骼', defaultOpacityShift: 0 },
-  'CT-Bones': { label: '骨骼（强化）', defaultOpacityShift: 0 },
-  'CT-Muscle': { label: '肌肉', defaultOpacityShift: 0 },
-  'CT-Fat': { label: '脂肪', defaultOpacityShift: 0 },
-  'CT-Lung': { label: '肺部', defaultOpacityShift: 0 },
-  'CT-Air': { label: '空气', defaultOpacityShift: 0 },
-  'CT-Chest-Vessels': { label: '胸部血管', defaultOpacityShift: 0 },
-  'CT-Chest-Contrast-Enhanced': { label: '胸部增强', defaultOpacityShift: 0 },
-  'CT-Pulmonary-Arteries': { label: '肺动脉', defaultOpacityShift: 0 },
-  'CT-Coronary-Arteries-2': { label: '冠状动脉', defaultOpacityShift: 0 },
-  'CT-Cardiac': { label: '心脏', defaultOpacityShift: 0 },
-  'CT-Liver-Vasculature': { label: '肝脏血管', defaultOpacityShift: 0 },
-  'CT-MIP': { label: '最大密度投影', defaultOpacityShift: 0 },
-  'MR-Default': { label: 'MR 默认', defaultOpacityShift: 0 },
-  'MR-Angio': { label: 'MR 血管', defaultOpacityShift: 0 },
-  'MR-T2-Brain': { label: 'MR T2 脑', defaultOpacityShift: 0 },
-  'DTI-FA-Brain': { label: 'DTI FA 脑', defaultOpacityShift: 0 },
+// 3D 体渲染外观预设（来自 3D Slicer 的 presets.xml，见 volume-presets.js）。
+// 不做任何不透明度偏移：Slicer 的预设在 Shift=0 下才是设计效果。
+const AUTO_VOLUME_PRESET = 'Auto';
+const AUTO_VOLUME_PRESET_LABEL = '默认（跟随窗宽窗位）';
+const VOLUME_RENDERING_PRESETS = {};
+VOLUME_PRESETS.forEach((preset) => {
+  VOLUME_RENDERING_PRESETS[preset.name] = { label: preset.label, defaultOpacityShift: 0 };
+});
+// 3D Slicer 在「不选预设」时并不是没有外观，而是把 2D 的窗宽/窗位 + 阈值
+// 抄成一套灰度 TF（黑→白）和线性不透明度，整个可见范围作为表面渲染。
+// 非 CT 数据默认走这个，就不会一上来套 CT-AAA2/MR-T2 这些按 HU/T2 标定的预设。
+VOLUME_RENDERING_PRESETS[AUTO_VOLUME_PRESET] = {
+  label: AUTO_VOLUME_PRESET_LABEL,
+  defaultOpacityShift: 0,
 };
 
 // ============================================================
@@ -161,20 +164,23 @@ const VOLUME_RENDERING_PRESETS = {
 let renderingEngine = null;
 let activePreset = 'soft';
 let activeBlendMode = 'composite';
-let activeVolumeRenderingPreset = 'CT-AAA2'; // 默认体渲染，不再提供 MIP/MinIP/MR 下拉
+let activeVolumeRenderingPreset = DEFAULT_VOLUME_PRESET;
 let activeVolumeOpacityShift = 0;
+// 3D 质量状态：交互中用 volume3DInteractiveQuality（挂载时实际成功的那档），
+// 停下来 180ms 后按 still 档再渲染一帧（Slicer 的 interactive/still 质量）。
+let volume3DInteractiveQuality = null;
+let volume3DQualityState = { still: false };
+let volume3DStillTimer = 0;
+let volumePresetPanelOpen = false;
+// 用户手动选过 3D 外观后，换层不再自动改；换新的体数据时重置
+let volumePresetUserChosen = false;
+let volumePresetDefaultForVolumeId = '';
+let autoVolumeTfTimer = 0;
 let hasData = false;
 let currentVolume = null;
 let currentVolumeId = null;
-// ---- 对比层：第二份同空间体数据（配准前后 / 多序列）----
-let compareEntries = [];       // 宿主 manifest 或文件选择里除主序列外的体数据
-let compareVolumeId = null;
-let compareVolume = null;
-let compareVisible = true;
-let compareOpacity = 0.45;
-let compareSourceName = '';
-const COMPARE_ACTOR_UID = 'medclawCompareVolume';
-const COMPARE_VIEWPORT_IDS = [VIEWPORT_IDS.AXIAL, VIEWPORT_IDS.SAGITTAL, VIEWPORT_IDS.CORONAL];
+let compareEntries = [];
+let displayLayers, referenceTransform;
 let toolsRegistered = false;
 let currentNiftiObjectUrl = null;
 let currentNiftiScaling = { slope: 1, intercept: 0, corrected: false };
@@ -213,6 +219,9 @@ let diagnosticMessage = null;
 let volumeShiftInput = null;
 let volumeShiftValue = null;
 let volumePresetSelect = null;
+let volumeBlendModeSelect = null;
+let volumePresetGridButton = null;
+let volumePresetPanel = null;
 let btnReset = null;
 let btnCrosshairs = null;
 let btnFullscreen = null;
@@ -354,6 +363,8 @@ function bindDom(root) {
   volumeShiftInput = q('#volumeShift');
   volumeShiftValue = q('#volumeShiftValue');
   volumePresetSelect = q('#volumePreset');
+  volumeBlendModeSelect = q('#volumeBlendMode');
+  volumePresetGridButton = q('#volumePresetGridBtn');
   btnReset = q('#btnReset');
   btnCrosshairs = q('#btnCrosshairs');
   btnFullscreen = q('#btnFullscreen');
@@ -480,7 +491,7 @@ function collectDicomTags(dataset) {
 function renderTagList(filterText = '') {
   const list = document.getElementById('tagList');
   if (!list) return;
-  const title = document.querySelector('.right .panel-title');
+  const title = document.getElementById('tagPanelTitle') || document.querySelector('.right .panel-title');
   if (title) {
     title.textContent = currentStudyMeta.modality === 'NIfTI' ? 'NIfTI 元数据' : 'DICOM Tags';
   }
@@ -1026,8 +1037,8 @@ function updateSourcePreview() {
   const wrap = document.querySelector('.source-preview-wrap');
   // 左栏隐藏（全屏显示 / 窄窗口）时整块预览没人看，别再做 WebGL → 2D 拷贝
   if (!canvas || !wrap || wrap.offsetParent === null) return;
-  const canvases = Array.from(document.querySelectorAll('#viewport-axial canvas'));
-  const axial = canvases.find((el) => el.width > 1 && el.height > 1);
+  const canvases = Array.from(document.querySelectorAll('#viewport-axial canvas.cornerstone-canvas'));
+  const axial = canvases.find((el) => el.clientWidth && el.width > 1 && el.height > 1);
   if (!axial || axial.width < 2 || axial.height < 2) {
     wrap.classList.remove('has-image');
     return;
@@ -1035,10 +1046,10 @@ function updateSourcePreview() {
   wrap.classList.add('has-image');
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  const rect = wrap.getBoundingClientRect();
-  if (rect.width < 8 || rect.height < 8) return;
-  const cssW = Math.max(1, Math.round(rect.width));
-  const cssH = Math.max(1, Math.round(rect.height));
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = Math.round(canvas.clientWidth * dpr);
+  const cssH = Math.round(canvas.clientHeight * dpr);
+  if (cssW < 8 || cssH < 8) return;
   if (canvas.width !== cssW) canvas.width = cssW;
   if (canvas.height !== cssH) canvas.height = cssH;
   ctx.fillStyle = '#000';
@@ -1068,11 +1079,11 @@ function ijkToOverlay(mask, canvas) {
   const rows = Number(currentStudyMeta.rows) || 0;
   if (cols > 1 && rows > 1) {
     return {
-      x: (Number(ijk[0]) / (cols - 1)) * canvas.width,
-      y: (Number(ijk[1]) / (rows - 1)) * canvas.height,
+      x: (Number(ijk[0]) / (cols - 1)) * canvas.clientWidth,
+      y: (Number(ijk[1]) / (rows - 1)) * canvas.clientHeight,
     };
   }
-  return { x: canvas.width / 2, y: canvas.height / 2 };
+  return { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
 }
 
 function maskOnCurrentSlice(mask, sliceIndex) {
@@ -1207,12 +1218,23 @@ function drawMaskOverlay() {
     if (!canvas || !host || !host.isConnected) return;
     // 单层图布局里的冠/矢视口是 display:none，别在隐藏视口上做逐像素重绘
     if (host.offsetParent === null) return;
-    const rect = host.getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(rect.width));
-    const cssH = Math.max(1, Math.round(rect.height));
-    if (cssW < 4 || cssH < 4) return;
-    if (canvas.width !== cssW) canvas.width = cssW;
-    if (canvas.height !== cssH) canvas.height = cssH;
+    // Coordinates from Cornerstone are CSS pixels. Allocate a backing store
+    // only for active overlays, using the content box (no viewport border).
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.round(canvas.clientWidth * dpr);
+    const h = Math.round(canvas.clientHeight * dpr);
+    if (w < 4 || h < 4) return;
+    if (!colors.size) {
+      if (canvas.width !== 1) canvas.width = canvas.height = 1;
+      canvas.__medclawOverlayImage = null;
+      overlaySignatureByCanvas.delete(canvas);
+      return;
+    }
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      overlaySignatureByCanvas.delete(canvas);
+    }
     const viewport = renderingEngine?.getViewport?.(viewportId);
     const signature = overlaySignature(plane, canvas, viewport);
     if (overlaySignatureByCanvas.get(canvas) === signature) return;
@@ -1226,7 +1248,10 @@ function drawMaskOverlay() {
       return;
     }
     if (plane !== 'axial') return;
+    ctx.save();
+    ctx.scale(w / canvas.clientWidth, h / canvas.clientHeight);
     drawMaskMarkers(ctx, canvas);
+    ctx.restore();
   });
 }
 
@@ -1238,7 +1263,7 @@ function drawMaskMarkers(ctx, canvas) {
     const pt = ijkToOverlay(mask, canvas);
     if (!pt) return;
     const selected = mask.id === selectedMaskId;
-    const radius = Math.max(10, Math.min(canvas.width, canvas.height) * 0.035);
+    const radius = Math.max(10, Math.min(canvas.clientWidth, canvas.clientHeight) * 0.035);
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
     ctx.fillStyle = rgbCss(mask.color, selected ? 0.28 : 0.18);
@@ -1274,8 +1299,8 @@ function drawLabelmapOnViewport(ctx, canvas, viewport, colors) {
   let bl;
   try {
     tl = viewport.canvasToWorld([0, 0]);
-    tr = viewport.canvasToWorld([width - 1, 0]);
-    bl = viewport.canvasToWorld([0, height - 1]);
+    tr = viewport.canvasToWorld([(width - 1) * canvas.clientWidth / width, 0]);
+    bl = viewport.canvasToWorld([0, (height - 1) * canvas.clientHeight / height]);
   } catch {
     return;
   }
@@ -1291,10 +1316,8 @@ function drawLabelmapOnViewport(ctx, canvas, viewport, colors) {
   const djY = (downIjk[1] - originIjk[1]) / Math.max(1, height - 1);
   const dkY = (downIjk[2] - originIjk[2]) / Math.max(1, height - 1);
   const { nx, ny, nz, labels } = currentLabelmap;
-  // 覆盖层是半透明的分割色块，没必要按 1:1 像素采样。视口越大步长越大，
-  // 大屏全屏时最多 3px 一格，逐像素矩阵换算的耗时可降到 1/9。
-  const area = width * height;
-  const step = area > 1600000 ? 3 : area > 700000 ? 2 : 1;
+  // Work at native density up to 2 MP, then bound per-frame resampling cost.
+  const step = Math.max(1, Math.ceil(Math.sqrt(width * height / 2100000)));
   let image = canvas.__medclawOverlayImage;
   if (!image || image.width !== width || image.height !== height) {
     image = ctx.createImageData(width, height);
@@ -1729,7 +1752,11 @@ function volumeIsPlanar(volume, imageCount) {
 }
 
 function acquisitionOrientationName() {
-  const iop = String(currentStudyMeta.imageOrientation || '')
+  const id = !useGpuRendering && getAxialViewport()?.getCurrentImageId?.();
+  const plane = id && metaData.get('imagePlaneModule', id);
+  const cosines = plane?.rowCosines && plane?.columnCosines
+    ? [...plane.rowCosines, ...plane.columnCosines].join(' ') : '';
+  const iop = String(cosines || currentStudyMeta.imageOrientation || '')
     .split(/\\|\s+/)
     .map(Number)
     .filter((n) => !Number.isNaN(n));
@@ -1749,7 +1776,8 @@ function acquisitionOrientationName() {
 
 function updatePrimaryViewLabel() {
   const planar = Boolean(document.body?.dataset.planarOnly);
-  const name = planar ? acquisitionOrientationName() : 'Axial';
+  const nativePlane = !useGpuRendering && isStackViewport(getAxialViewport());
+  const name = planar || nativePlane ? acquisitionOrientationName() : 'Axial';
   const lbl = document.querySelector('#container-axial .corner.tl .lbl');
   if (lbl) lbl.textContent = name;
   const vpLabel = document.querySelector('#container-axial .viewport-label');
@@ -1760,7 +1788,20 @@ function updatePrimaryViewLabel() {
     Sagittal: ['A', 'P', 'S', 'I'],
     Coronal: ['R', 'L', 'S', 'I'],
   };
-  const labels = map[name] || map.Axial;
+  let labels = map[name] || map.Axial;
+  if (nativePlane) {
+    // Native stack order can differ from the resliced LPS orientation.
+    const vp = getAxialViewport();
+    const id = vp.getCurrentImageId?.();
+    const plane = id && metaData.get('imagePlaneModule', id);
+    const edges = v => {
+      if (!v?.length) return ['', ''];
+      const axis = [0, 1, 2].sort((a, b) => Math.abs(v[b]) - Math.abs(v[a]))[0];
+      const pair = ['RL', 'AP', 'IS'][axis].split('');
+      return (v[axis] < 0) !== (vp.getRotation?.() === 180) ? pair.reverse() : pair;
+    };
+    labels = [...edges(plane?.rowCosines), ...edges(plane?.columnCosines)];
+  }
   if (marks.length >= 4) {
     marks[0].textContent = labels[0];
     marks[1].textContent = labels[1];
@@ -1784,7 +1825,16 @@ function applyStackOrientationToMatchMpr(viewport = getAxialViewport()) {
   try {
     // StackViewport.setProperties() ignores rotation. Use the dedicated API.
     if (typeof viewport.setRotation === 'function') {
-      viewport.setRotation(STACK_MATCH_MPR_ROTATION);
+      const cpuVolume = !useGpuRendering && /^(nifti|localVolume):/.test(viewport.getCurrentImageId?.() || '');
+      if (cpuVolume) {
+        const plane = metaData.get('imagePlaneModule', viewport.getCurrentImageId());
+        const reversed = plane?.rowCosines?.[0] < -0.5 && plane?.columnCosines?.[1] < -0.5;
+        viewport.setRotation(reversed ? 180 : 0);
+        // CPU setRotation alone does not invalidate its cached canvas transform.
+        viewport.setCamera({ scale: viewport.getZoom() });
+      } else {
+        viewport.setRotation(STACK_MATCH_MPR_ROTATION);
+      }
       return;
     }
     viewport.setCamera?.({
@@ -1809,7 +1859,7 @@ function enableOrthographicAxial() {
     VIEWPORT_IDS.AXIAL,
     'viewport-axial',
     Enums.OrientationAxis.AXIAL,
-    Enums.RenderBackends.GPU
+    useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU
   );
 }
 
@@ -1853,15 +1903,33 @@ async function displayStackOnAxial(imageIds, options = {}) {
     type: Enums.ViewportType.STACK,
     element: axialEl,
     defaultOptions: {
+      renderBackend: useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU,
       background: [0, 0, 0],
     },
   });
   const viewport = renderingEngine.getViewport(VIEWPORT_IDS.AXIAL);
-  await viewport.setStack(imageIds, 0);
+  const index = Math.min(imageIds.length - 1, options.index ?? 0);
+  await viewport.setStack(imageIds, index);
+  if (!useGpuRendering) {
+    const image = cache.getImage(imageIds[index]);
+    if (image?.rowPixelSpacing > image?.columnPixelSpacing) {
+      // StackViewport.getCameraCPU uses physical distance per CSS pixel,
+      // while setCameraCPU assumes square pixels. Correct only parallel
+      // zoom requests so a drag doesn't compound the spacing ratio.
+      const setCamera = viewport.setCamera.bind(viewport);
+      viewport.setCamera = (camera, ...args) => {
+        if (camera.parallelScale > 0 && camera.scale == null) {
+          const before = viewport.getCamera();
+          camera = { ...camera, scale: before.scale * before.parallelScale / camera.parallelScale };
+        }
+        return setCamera(camera, ...args);
+      };
+    }
+  }
   const preset = PRESETS[activePreset] || PRESETS.soft;
   let voiRange = getPresetVoiRange(preset);
   {
-    const image = cache.getImage(imageIds[0]);
+    const image = cache.getImage(imageIds[index]);
     const min = image?.minPixelValue;
     const max = image?.maxPixelValue;
     const localStack = String(imageIds[0] || '').startsWith('localVolume:');
@@ -1870,6 +1938,7 @@ async function displayStackOnAxial(imageIds, options = {}) {
       voiRange = { lower: min, upper: Math.max(min + 1e-3, max) };
     }
   }
+  if (options.voiRange) voiRange = options.voiRange;
   lastVoiRange = voiRange;
   try {
     viewport.setProperties({ voiRange });
@@ -1885,15 +1954,6 @@ async function displayStackOnAxial(imageIds, options = {}) {
   applyStackOrientationToMatchMpr(viewport);
   viewport.render();
   pendingStackImageIds = imageIds.slice();
-  const renderedEl = viewport.element;
-  if (renderedEl) {
-    const onFirstRender = () => {
-      renderedEl.removeEventListener(Enums.Events.IMAGE_RENDERED, onFirstRender);
-      scheduleFitViewport();
-    };
-    renderedEl.addEventListener(Enums.Events.IMAGE_RENDERED, onFirstRender);
-    setTimeout(() => renderedEl.removeEventListener(Enums.Events.IMAGE_RENDERED, onFirstRender), 4000);
-  }
   scheduleFitViewport();
   if (planarOnly) {
     document.body.dataset.planarOnly = '1';
@@ -2056,16 +2116,23 @@ function bindViewportHudEvents() {
     if (!el || hudBoundElements.has(el)) return;
     hudBoundElements.add(el);
     const onVoi = (event) => {
+      if (voiSyncGuard) return;
       const range = event?.detail?.range || event?.detail?.voiRange;
       if (range?.lower != null && range?.upper != null) {
         lastVoiRange = range;
+        displayLayers.nativeRange(range,true);
         syncMprVoiRange(viewportId, range);
+        // 3D 外观是「默认」时，跟着 2D 窗宽窗位重建
+        scheduleAutoVolumeTfRefresh();
       }
       scheduleHudRefresh();
     };
     trackListener(el, Enums.Events.CAMERA_MODIFIED, () => scheduleHudRefresh());
     trackListener(el, Enums.Events.VOI_MODIFIED, onVoi);
-    trackListener(el, Enums.Events.IMAGE_RENDERED, () => scheduleHudRefresh());
+    trackListener(el, Enums.Events.IMAGE_RENDERED, () => {
+      displayLayers.draw(renderingEngine?.getViewport(viewportId));
+      scheduleHudRefresh();
+    });
     trackListener(el, Enums.Events.VOLUME_NEW_IMAGE, () => scheduleHudRefresh());
   });
 }
@@ -2087,7 +2154,8 @@ function refreshHud() {
   const axialInfo = getDisplaySliceInfo(axial);
   const sliceIndex = axialInfo.index - 1;
   const sliceCount = axialInfo.count;
-  const voi = readViewportVoi(axial)
+  const selectedWindow = displayLayers.overlayWindow;
+  const voi = selectedWindow || readViewportVoi(axial)
     || voiToWindow(lastVoiRange)
     || (currentVolume?.voxelManager?.getRange
       ? (() => {
@@ -2100,15 +2168,11 @@ function refreshHud() {
   const cols = currentStudyMeta.columns || '';
   const rows = currentStudyMeta.rows || '';
   const size = rows && cols ? `${cols} × ${rows}` : '';
-  let zoomText = 'Zoom —';
-  try {
-    const zoom = typeof axial.getZoom === 'function' ? axial.getZoom() : NaN;
-    if (Number.isFinite(zoom) && zoom > 0) {
-      zoomText = `Zoom ${Math.max(1, Math.round(zoom * 100))}%`;
-    }
-  } catch {
-    /* ignore */
-  }
+  const zoomLabel = viewport => {
+    const zoom = viewport?.getZoom?.();
+    return Number.isFinite(zoom) && zoom > 0 ? 'Zoom ' + Math.max(1, Math.round(zoom * 100)) + '%' : '';
+  };
+  const zoomText = zoomLabel(axial);
 
   const axBl = document.getElementById('hudAxBl');
   const axBr = document.getElementById('hudAxBr');
@@ -2122,21 +2186,25 @@ function refreshHud() {
   const cor = renderingEngine?.getViewport?.(VIEWPORT_IDS.CORONAL);
   const sag = renderingEngine?.getViewport?.(VIEWPORT_IDS.SAGITTAL);
   if (corBl && cor) {
-    const corVoi = readViewportVoi(cor) || voi;
+    const corVoi = selectedWindow || readViewportVoi(cor) || voi;
     const corWc = corVoi ? `W: ${corVoi.width} &nbsp;C: ${corVoi.center}` : wcLine;
     const corInfo = getDisplaySliceInfo(cor);
     setHudInnerHtml(corBl, 'corBl', `Slice: <b>${corInfo.index} / ${corInfo.count}</b><br>${corWc}`);
   }
   if (sagBl && sag) {
-    const sagVoi = readViewportVoi(sag) || voi;
+    const sagVoi = selectedWindow || readViewportVoi(sag) || voi;
     const sagWc = sagVoi ? `W: ${sagVoi.width} &nbsp;C: ${sagVoi.center}` : wcLine;
     const sagInfo = getDisplaySliceInfo(sag);
     setHudInnerHtml(sagBl, 'sagBl', `Slice: <b>${sagInfo.index} / ${sagInfo.count}</b><br>${sagWc}`);
   }
-  if (corBr) corBr.textContent = size;
-  if (sagBr) sagBr.textContent = size;
+  const dims = currentVolume?.dimensions;
+  for (const [vp, element, key, axis] of [[cor, corBr, 'corBr', 0], [sag, sagBr, 'sagBr', 1]]) {
+    if (!vp || !element) continue;
+    const matrix = dims ? dims[axis] + ' × ' + dims[2] : '';
+    setHudInnerHtml(element, key, [zoomLabel(vp), matrix].filter(Boolean).join('<br>'));
+  }
   if (statusLeft) {
-    const statusHtml = `Image <b>${sliceIndex + 1} / ${sliceCount}</b>`;
+    const statusHtml = `${useGpuRendering ? '' : 'CPU · '}Image <b>${sliceIndex + 1} / ${sliceCount}</b>`;
     if (statusLeft.innerHTML !== statusHtml) statusLeft.innerHTML = statusHtml;
   }
 
@@ -2369,10 +2437,12 @@ async function applyViewerLayout(layout) {
   const previous = currentViewerLayout
     || document.getElementById('viewportGrid')?.getAttribute('data-layout')
     || 'single';
-  let next = normalizeViewerLayout(layout);
-  if (document.body?.dataset.stackFallback || document.body?.dataset.planarOnly) {
+  const next = normalizeViewerLayout(layout);
+  if (!useGpuRendering || document.body?.dataset.stackFallback || document.body?.dataset.planarOnly) {
     if (next !== 'single') {
-      setStatus('当前影像无法切换 MPR/3D，仅支持单层显示', 'error');
+      setStatus(!useGpuRendering
+        ? '正在使用 CPU 切片浏览。MPR 和 3D 需要 WebGL2，请检查硬件加速或显卡驱动。'
+        : '当前影像仅支持单层显示', 'error');
       applyGridLayout('single');
       currentViewerLayout = 'single';
       return 'single';
@@ -2388,7 +2458,7 @@ async function applyViewerLayout(layout) {
       if (document.body?.dataset.planarOnly && currentVolume) {
         applyAcquisitionViewIfPlanar(currentVolume, sourceImageCount());
       }
-      fitMprCamerasAfterLayout();
+      scheduleFitViewport();
       return next;
     }
 
@@ -2401,25 +2471,18 @@ async function applyViewerLayout(layout) {
     if (token !== layoutSwitchToken) return currentViewerLayout;
     applyGridLayout(next);
     currentViewerLayout = next;
-    await waitAnimationFrames(2);
-    try {
-      resizeEngineIfNeeded(true);
-    } catch {
-      /* ignore */
-    }
-    resetVolumeViewportCameras();
+    await waitAnimationFrames(1);
+    if (token !== layoutSwitchToken) return currentViewerLayout;
+    resizeEngineIfNeeded();
     safeRenderViewports(MPR_VIEWPORT_IDS);
 
     if (next === 'four') {
       try {
         await waitForElementSize('viewport-3d');
-        try {
-          renderingEngine.resize(true, false);
-        } catch {
-          /* ignore */
-        }
+        if (token !== layoutSwitchToken) return currentViewerLayout;
         await ensureVolume3DOnDemand();
       } catch (error3d) {
+        if (token !== layoutSwitchToken) return currentViewerLayout;
         const reason = error3d?.message || String(error3d);
         const mprOk = !!(
           renderingEngine?.getViewport?.(VIEWPORT_IDS.SAGITTAL)
@@ -2429,7 +2492,7 @@ async function applyViewerLayout(layout) {
           applyGridLayout('mpr');
           currentViewerLayout = 'mpr';
           setStatus(`3D 加载失败：${reason}。已切回三视图布局。`, 'error');
-          fitMprCamerasAfterLayout();
+          scheduleFitViewport();
           return 'mpr';
         }
         applyGridLayout('single');
@@ -2444,11 +2507,16 @@ async function applyViewerLayout(layout) {
 
     if (token !== layoutSwitchToken) return currentViewerLayout;
     setStatus(next === 'mpr' ? 'MPR 三视图已就绪' : 'MPR + 3D 已就绪', 'success');
-    fitMprCamerasAfterLayout();
+    scheduleFitViewport();
     scheduleMaskOverlay();
     syncMaskSurfaces();
     return next;
   } catch (error) {
+    if (token !== layoutSwitchToken) return currentViewerLayout;
+    if (isWebGlRenderError(error) && pendingStackImageIds.length) {
+      await restoreCpuStack(error);
+      return 'single';
+    }
     console.warn('切换布局失败:', error);
     applyGridLayout(previous);
     currentViewerLayout = previous;
@@ -2507,16 +2575,8 @@ function setViewerFullscreen(on, options = {}) {
       /* ignore */
     }
   }
-  // 视口尺寸变了：重算一次 canvas 并重新适配相机
-  requestAnimationFrame(() => {
-    try {
-      renderingEngine?.resize?.(true, false);
-    } catch {
-      /* ignore */
-    }
-    scheduleFitViewport();
-    scheduleMaskOverlay();
-  });
+  scheduleFitViewport();
+  scheduleMaskOverlay();
   return next;
 }
 
@@ -2539,17 +2599,10 @@ async function ensureMprVolumes() {
   if (mprVolumesReady && currentVolume && currentVolumeId
       && renderingEngine?.getViewport?.(VIEWPORT_IDS.SAGITTAL)
       && renderingEngine?.getViewport?.(VIEWPORT_IDS.CORONAL)) {
-    safeRenderViewports(MPR_VIEWPORT_IDS);
     return;
   }
   if (!hasData || !renderingEngine) {
     throw new Error('还没有可显示的影像，无法重建 MPR');
-  }
-  await waitAnimationFrames(2);
-  try {
-    renderingEngine.resize(true, false);
-  } catch {
-    /* ignore */
   }
   const axial = renderingEngine.getViewport(VIEWPORT_IDS.AXIAL);
   const stackIndex = isStackViewport(axial) ? (axial.getCurrentImageIdIndex?.() ?? 0) : 0;
@@ -2667,11 +2720,6 @@ async function waitForElementSize(elementId, frames = 30) {
   for (let i = 0; i < frames; i += 1) {
     if (viewportElementSizeOk(elementId)) return true;
     await waitAnimationFrames(1);
-    try {
-      renderingEngine?.resize?.(true, false);
-    } catch {
-      /* ignore */
-    }
   }
   return viewportElementSizeOk(elementId);
 }
@@ -2717,18 +2765,8 @@ async function ensureVolume3DOnDemand() {
   if (!currentVolumeId || !currentVolume) {
     throw new Error('尚未重建体数据，无法加载 3D');
   }
+  if (!useGpuRendering) throw new Error('当前使用 CPU，3D 需要 WebGL2 硬件加速');
   volume3DEnabled = true;
-  try {
-    setUseCPURendering(false, false);
-  } catch {
-    /* ignore */
-  }
-  await waitForElementSize('viewport-3d');
-  try {
-    renderingEngine.resize(true, false);
-  } catch {
-    /* ignore */
-  }
   if (volume3dReady && renderingEngine.getViewport?.(VIEWPORT_IDS.D3)
       && viewportElementSizeOk('viewport-3d')) {
     setVolume3DPendingUi(false, '3D 渲染');
@@ -2747,12 +2785,6 @@ async function ensureVolume3DOnDemand() {
     throw new Error('3D 体渲染初始化失败，请检查显卡或改用三视图 MPR');
   }
   setup3DToolGroup();
-  try {
-    renderingEngine.getViewport(VIEWPORT_IDS.D3)?.resetCamera?.();
-  } catch {
-    /* ignore */
-  }
-  safeRenderViewports([VIEWPORT_IDS.D3]);
   setVolume3DPendingUi(false, '3D 渲染');
   volume3dReady = true;
   syncMaskSurfaces();
@@ -2970,7 +3002,59 @@ function getVolumeScalarRange(volume = currentVolume) {
 }
 
 /**
+ * 体数据标量分位数（抽样估算）。MR/DWI 的 p99 可能远高于组织强度
+ * （例如配准后的 b0：中位数 ~136、p99 ~2000），拿 min..max 当窗宽会把
+ * 整幅图压成灰色，所以非 CT 数据的初始窗用 P2~P98。
+ */
+function estimateVolumePercentiles(volume = currentVolume, sampleCount = 20000) {
+  const dims = Array.from(volume?.dimensions || []);
+  if (dims.length < 3) return null;
+  const total = dims[0] * dims[1] * dims[2];
+  if (!(total > 0)) return null;
+  const vm = volume?.voxelManager;
+  const values = [];
+  try {
+    if (vm?.getAtIndex) {
+      const stride = Math.max(1, Math.floor(total / sampleCount));
+      for (let i = 0; i < total; i += stride) {
+        const value = Number(vm.getAtIndex(i));
+        // 0 通常是配准/重建后的背景填充，会把 P2 拉到 0、让 3D 默认外观
+        // 把背景噪声也画出来；分位数只统计非 0 体素。
+        if (Number.isFinite(value) && value !== 0) values.push(value);
+      }
+    } else {
+      const data = volume?.getScalarData?.();
+      if (!data?.length) return null;
+      const stride = Math.max(1, Math.floor(data.length / sampleCount));
+      for (let i = 0; i < data.length; i += stride) {
+        const value = Number(data[i]);
+        if (Number.isFinite(value) && value !== 0) values.push(value);
+      }
+    }
+  } catch (error) {
+    console.warn('估算体数据分位数失败:', error);
+    return null;
+  }
+  if (values.length < 32) return null;
+  values.sort((a, b) => a - b);
+  const pick = (q) => values[
+    Math.min(values.length - 1, Math.max(0, Math.round(q * (values.length - 1))))
+  ];
+  return {
+    p02: pick(0.02),
+    p50: pick(0.5),
+    p70: pick(0.7),
+    p85: pick(0.85),
+    p90: pick(0.9),
+    p95: pick(0.95),
+    p98: pick(0.98),
+  };
+}
+
+/**
  * CT HU 用预设窗；分割掩膜 / 小动态范围数据自动拉满全范围，避免「有十字线但全黑」。
+ * 非 CT（MR/DWI/PET/NIfTI）用 P2~P98 稳健窗：CT 的 soft/lung/bone 窗套到 MR 上会
+ * 出现大片灰底、脑组织过曝（2026-12-15 配准 b0 就是 W400/C40 导致的灰块）。
  */
 function resolveVoiRange(presetName, volume = currentVolume) {
   const preset = PRESETS[presetName] || PRESETS.soft;
@@ -2981,10 +3065,21 @@ function resolveVoiRange(presetName, volume = currentVolume) {
 
   const { min, max } = scalar;
   const span = max - min;
-  // 典型 CT：含负 HU 或跨度很大；分割标签常见 0/1、0..N 小整数
-  const looksLikeCT = min <= -200 || max >= 800 || span >= 200;
+  const modality = String(currentStudyMeta?.modality || '').toUpperCase();
+  // 典型 CT：DICOM 模态是 CT，或含空气（负 HU）
+  const looksLikeCT = modality === 'CT' || min <= -200 || (min < -20 && max >= 800);
   if (looksLikeCT) {
     return { voiRange: getPresetVoiRange(preset), mode: 'preset', label: preset.label };
+  }
+
+  const pct = estimateVolumePercentiles(volume);
+  if (pct && Number.isFinite(pct.p02) && Number.isFinite(pct.p98) && pct.p98 > pct.p02) {
+    return {
+      voiRange: { lower: pct.p02, upper: pct.p98 },
+      mode: 'auto',
+      label: '自动窗 (P2~P98)',
+      scalar,
+    };
   }
 
   const pad = span > 0 ? span * 0.02 : 0.5;
@@ -3088,7 +3183,7 @@ function setVolume3DPendingUi(pending, labelText) {
 function removeViewportVolumeActors(viewport) {
   if (!viewport) return;
   try {
-    const actorUIDs = (viewport.getActors?.() || [])
+    const actorUIDs = Array.from(viewport.getActors?.() || [])
       .map((entry) => entry?.uid)
       .filter(Boolean);
     if (actorUIDs.length && typeof viewport.removeVolumeActors === 'function') {
@@ -3105,6 +3200,15 @@ function removeViewportVolumeActors(viewport) {
 
 /** 完全卸掉 3D 视口（每次重新导入前调用，避免第二次 setVolumes 卡在旧状态）。 */
 function tearDownVolume3DViewport() {
+  clearTimeout(autoVolumeTfTimer);
+  autoVolumeTfTimer = 0;
+  volumePointerDown = false;
+  if (volume3DStillTimer) {
+    clearTimeout(volume3DStillTimer);
+    volume3DStillTimer = 0;
+  }
+  volume3DQualityState = { still: false };
+  volume3DInteractiveQuality = null;
   try {
     if (ToolGroupManager.getToolGroup(TOOL_GROUP_3D)) {
       ToolGroupManager.destroyToolGroup(TOOL_GROUP_3D);
@@ -3135,6 +3239,11 @@ function tearDownVolume3DViewport() {
  * @returns {number} 本次 load token
  */
 function beginDataLoad() {
+  displayLayers.reset();
+  referenceTransform = null;
+  compareEntries = [];
+  refreshSeriesStrip();
+  layoutSwitchToken += 1;
   dataLoadToken += 1;
   const token = dataLoadToken;
 
@@ -3167,6 +3276,10 @@ function beginDataLoad() {
     }
   }
 
+  if (currentNiftiObjectUrl) {
+    URL.revokeObjectURL(currentNiftiObjectUrl);
+    currentNiftiObjectUrl = null;
+  }
   const previousVolumeId = currentVolumeId;
   invalidateMaskSurfaces();
   resetMaskVolumeDim();
@@ -3239,7 +3352,7 @@ function disableVolume3D(reason, options = {}) {
     soft ? '3D 渲染（已跳过）' : '3D 渲染（不可用）'
   );
 
-  if (recoverMpr && hasData && currentVolumeId) {
+  if (recoverMpr && hasData && (currentVolumeId || pendingStackImageIds.length)) {
     // 异步恢复，避免在 render 异常栈里同步重建
     queueMicrotask(() => {
       recoverMprRendering(shortReason).catch((err) => {
@@ -3263,7 +3376,8 @@ function disableVolume3D(reason, options = {}) {
  * 简单路径失败则重建仅含 MPR 的渲染引擎。
  */
 async function recoverMprRendering(reason = '') {
-  if (!hasData || !currentVolumeId || !currentVolume) return false;
+  if (!hasData) return false;
+  if (!useGpuRendering || !currentVolumeId || !currentVolume) return restoreCpuStack(reason);
   console.warn('恢复 MPR 渲染…', reason);
 
   const rebindAndDraw = async () => {
@@ -3298,25 +3412,8 @@ async function recoverMprRendering(reason = '') {
     destroyToolGroups();
     destroyRenderingEngineQuietly();
 
-    // 上下文已坏时优先保住 MPR：仍尝试 GPU 单上下文；再建失败则 CPU
-    let backend = useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU;
-    try {
-      renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
-      enableMprViewports(backend);
-    } catch (gpuError) {
-      console.error('GPU 重建失败，改 CPU:', gpuError);
-      useGpuRendering = false;
-      backend = Enums.RenderBackends.CPU;
-      try {
-        setUseCPURendering(true, false);
-      } catch {
-        /* ignore */
-      }
-      destroyRenderingEngineQuietly();
-      renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
-      enableMprViewports(backend);
-    }
-
+    renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
+    enableMprViewports(Enums.RenderBackends.GPU);
     await rebindAndDraw();
     const camerasReady = await waitForMprCameras(2000);
     createToolGroups(keepCrosshairs && camerasReady);
@@ -3327,11 +3424,7 @@ async function recoverMprRendering(reason = '') {
     return true;
   } catch (error) {
     console.error('MPR 重建恢复失败:', error);
-    setStatus(
-      `三视图恢复失败: ${summarizeRenderError(error)}。请刷新页面后仅查看轴/冠/矢，或更换浏览器/开启硬件加速。`,
-      'error'
-    );
-    return false;
+    return restoreCpuStack(error);
   }
 }
 
@@ -3436,6 +3529,7 @@ async function setupVolume3DViewport(volumeId, volume, token = dataLoadToken) {
           applyAbdomenOverlayVolumeTf(actorAfterMount);
       }
       // 先设体绘制预设/不透明度，再统一 render，避免「先 2D 后 3D」闪一下
+      ensureDefaultVolumeRenderingPreset();
       await applyVolumeRenderingPreset(activeVolumeRenderingPreset, false, quality, {
         softRender: !isLast,
         skipRender: true,
@@ -3444,11 +3538,16 @@ async function setupVolume3DViewport(volumeId, volume, token = dataLoadToken) {
       if (!isLoadTokenCurrent(token)) return false;
 
       try {
-        viewport3D.resetCamera?.();
+        // 标准患者视角（正前略偏上、头朝上）+ fit，和 Slicer 默认 3D 视图一致
+        if (!applyStandardVolume3DCamera(viewport3D)) viewport3D.resetCamera?.();
       } catch {
         /* ignore */
       }
 
+      // On the normal path present the final TF and sampling in the first frame.
+      // Keep the reduced samples on retries and for very large/slow volumes.
+      const startStill = i === 0 && gpuProfile.tier !== 'low' && strategy.voxels < 70000000;
+      if (startStill) setVolumeRenderingQuality(actorAfterMount, stillVolumeQuality(), { still: true });
       const rendered = safeRenderViewports([VIEWPORT_IDS.D3], {
         onWebGlError: isLast ? 'disable3d' : 'throw',
       });
@@ -3466,6 +3565,11 @@ async function setupVolume3DViewport(volumeId, volume, token = dataLoadToken) {
       }
       setVolume3DPendingUi(false, '3D 渲染');
       syncMaskSurfaces();
+      volume3DInteractiveQuality = quality;
+      volume3DQualityState.still = startStill;
+      bindVolume3DQualityEvents(viewport3D);
+      applyVolume3DBackground();
+      if (!startStill && i === 0) scheduleVolume3DStillRefine(240);
       const msg =
         i === 0
           ? strategy.note
@@ -3582,7 +3686,7 @@ async function initCornerstone() {
   // 若这里仍按 GPU 初始化，new RenderingEngine/enableElement 会在 vtk 内部
   // 对 null 上下文调 blendFuncSeparate，抛 TypeError，整页只剩「初始化失败」。
   gpuProfile = detectGpuProfile();
-  const gpuAvailable = gpuProfile.capabilities?.webgl !== false;
+  const gpuAvailable = !!gpuProfile.capabilities?.webgl2;
   // Use one shared GPU context for MPR and volume rendering.
   useGpuRendering = gpuAvailable;
   volume3DEnabled = gpuAvailable;
@@ -3626,7 +3730,7 @@ async function initCornerstone() {
   cornerstoneDICOMImageLoader.init({
     useLegacyMetadataProvider: true,
     // 轻薄本上过多 worker 会与 GPU 解码/上传抢内存
-    maxWebWorkers: Math.max(1, Math.floor(hw / (gpuProfile.tier === 'high' ? 2 : 3))),
+    maxWebWorkers: Math.min(gpuProfile.tier === 'high' ? 8 : 4, Math.max(1, Math.floor(hw / 3))),
   });
 
   // The NIfTI package supplies an image loader; core still owns volume creation.
@@ -3655,7 +3759,8 @@ async function initCornerstone() {
   eventTarget.addEventListener(Enums.Events.WEBGL_CONTEXT_LOST, () => {
     // 上下文一丢，这块 GPU 在本页就不能再用了（同进程后续页面也会拿不到
     // WebGL）。MPR 恢复直接走 CPU，别再用 GPU 重建把上下文再弄丢一次。
-    useGpuRendering = false;
+    if (!useGpuRendering) return;
+    switchToCpuRendering('WebGL 上下文丢失');
     disableVolume3D('WebGL 上下文丢失（显存可能不足）');
   });
 
@@ -3696,7 +3801,7 @@ function destroyRenderingEngineQuietly() {
 
 function switchToCpuRendering(reason) {
   if (!useGpuRendering) return false;
-  console.warn('GPU/WebGL 不可用，MPR 改 CPU 渲染:', reason);
+  console.warn('GPU/WebGL 不可用，改用 CPU 切片浏览:', reason);
   useGpuRendering = false;
   volume3DEnabled = false;
   try {
@@ -3723,16 +3828,7 @@ function enableOrthographicViewport(viewportId, elementId, orientation, backend)
       background: [0, 0, 0],
     },
   };
-  try {
-    renderingEngine.enableElement(options);
-  } catch (error) {
-    if (backend === Enums.RenderBackends.GPU && switchToCpuRendering(error)) {
-      options.defaultOptions.renderBackend = Enums.RenderBackends.CPU;
-      renderingEngine.enableElement(options);
-      return;
-    }
-    throw error;
-  }
+  renderingEngine.enableElement(options);
 }
 
 function enableAxialViewport(backend) {
@@ -3744,14 +3840,86 @@ function enableAxialViewport(backend) {
   );
 }
 
-function rebuildEngineForCpuMpr(reason) {
-  console.warn('MPR 改走 CPU 重建:', reason);
+// Cornerstone's default CPU LUT indexes by integer value. Fractional voxel
+// intensities must be mapped directly, without allocating a range-sized LUT.
+function renderCpuScalarSlice(enabled) {
+  const { image, canvas, viewport, renderingTools } = enabled;
+  const { width, height } = image;
+  const buf = renderingTools.scalarCanvas || document.createElement('canvas');
+  renderingTools.scalarCanvas = buf;
+  if (buf.width !== width || buf.height !== height) {
+    buf.width = width;
+    buf.height = height;
+  }
+  const ctx = buf.getContext('2d');
+  let rgba = renderingTools.scalarPixels;
+  if (!rgba || rgba.width !== width || rgba.height !== height) {
+    rgba = ctx.createImageData(width, height);
+    renderingTools.scalarPixels = rgba;
+  }
+  const raw = image.getPixelData();
+  const { windowWidth, windowCenter } = viewport.voi;
+  // Cornerstone adds 1 and 0.5 when converting a VOI range to width/center.
+  const gain = 255 / Math.max(1e-6, windowWidth - 1);
+  for (let i = 0; i < raw.length; i++) {
+    const gray = (raw[i] - windowCenter + 0.5) * gain + 127.5;
+    const p = i * 4;
+    rgba.data[p] = rgba.data[p + 1] = rgba.data[p + 2] = viewport.invert ? 255 - gray : gray;
+    rgba.data[p + 3] = 255;
+  }
+  ctx.putImageData(rgba, 0, 0);
+  const out = canvas.getContext('2d');
+  out.resetTransform();
+  out.fillStyle = '#000';
+  out.fillRect(0, 0, canvas.width, canvas.height);
+  out.setTransform(...enabled.transform.getMatrix());
+  out.drawImage(buf, 0, 0);
+  out.resetTransform();
+}
+
+async function restoreCpuStack(reason) {
+  const token = dataLoadToken;
+  const ids = pendingStackImageIds.slice();
+  if (!ids.length) throw new Error('缺少原始切片');
+  const old = getAxialViewport();
+  const index = hasData && old ? currentSliceIndex(old) : Math.floor(ids.length / 2);
+  const range = lastVoiRange || (currentVolume && resolveVoiRange(activePreset, currentVolume).voiRange);
+  destroyToolGroups();
   switchToCpuRendering(reason);
   destroyRenderingEngineQuietly();
   mprVolumesReady = false;
   volume3dReady = false;
   renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
-  enableAxialViewport(Enums.RenderBackends.CPU);
+  currentViewerLayout = 'single';
+  applyGridLayout('single');
+  // StackViewport's CPU loader requires VOI metadata on every cached slice.
+  for (const id of ids) {
+    const image = cache.getImage(id);
+    if (image && /^(nifti|localVolume):/.test(id)) {
+      // NIfTI values are already scaled by correctedNiftiImageLoader.
+      image.slope = 1;
+      image.intercept = 0;
+      if (image.getPixelData() instanceof Float32Array || image.maxPixelValue - Math.min(0, image.minPixelValue) > 65535) {
+        // Prevent StackViewport from replacing the volume's shared float
+        // buffer with a per-slice Uint16 rescale before our render callback.
+        image.preScale = { scaled: true, scalingParameters: { rescaleSlope: 1, rescaleIntercept: 0 } };
+        image.render = renderCpuScalarSlice;
+      }
+    }
+    if (image && range && (image.windowWidth == null || image.windowCenter == null)) {
+      image.windowWidth = range.upper - range.lower;
+      image.windowCenter = (range.upper + range.lower) / 2;
+    }
+  }
+  await displayStackOnAxial(ids, { index, voiRange: range });
+  if (!isLoadTokenCurrent(token)) return false;
+  if (hasData) {
+    createToolGroups(false);
+    bindViewportHudEvents();
+    refreshHud();
+  }
+  setStatus('正在使用 CPU 切片浏览，MPR 和 3D 需要 WebGL2。', 'success');
+  return true;
 }
 
 function enableSecondaryMprViewports() {
@@ -3762,13 +3930,13 @@ function enableSecondaryMprViewports() {
     VIEWPORT_IDS.SAGITTAL,
     'viewport-sagittal',
     Enums.OrientationAxis.SAGITTAL,
-    Enums.RenderBackends.GPU
+    useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU
   );
   enableOrthographicViewport(
     VIEWPORT_IDS.CORONAL,
     'viewport-coronal',
     Enums.OrientationAxis.CORONAL,
-    Enums.RenderBackends.GPU
+    useGpuRendering ? Enums.RenderBackends.GPU : Enums.RenderBackends.CPU
   );
 }
 
@@ -3789,6 +3957,10 @@ function ensureVolume3DViewport() {
     const offscreen = renderingEngine.getOffscreenMultiRenderWindow(VIEWPORT_IDS.AXIAL);
     const gl = offscreen?.getOpenGLRenderWindow?.().get3DContext();
     if (!gl || gl.isContextLost()) throw new Error('WebGL2 上下文不可用或已丢失');
+    gpuProfile.max3DTextureSize = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
+    if (gpuProfile.max3DTextureSize && currentVolume?.dimensions?.some(n => n > gpuProfile.max3DTextureSize)) {
+      throw new Error('体数据超过显卡的 3D 纹理上限 ' + gpuProfile.max3DTextureSize);
+    }
     renderingEngine.enableElement({
       viewportId: VIEWPORT_IDS.D3,
       type: Enums.ViewportType.VOLUME_3D,
@@ -3800,6 +3972,8 @@ function ensureVolume3DViewport() {
     });
     const label = d3El.parentElement?.querySelector?.('.viewport-label');
     if (label) label.textContent = '3D 渲染';
+    // 清屏 alpha=0，让 #viewport-3d 的 CSS 渐变背景透出来（vtk.js 没有渐变背景）
+    applyVolume3DBackground();
     return true;
   } catch (error) {
     console.warn('按需创建 3D 视口失败:', error);
@@ -3815,7 +3989,6 @@ function createViewports() {
   } catch {
     /* ignore */
   }
-  renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
   const axialOptions = {
     viewportId: VIEWPORT_IDS.AXIAL,
     type: Enums.ViewportType.STACK,
@@ -3823,6 +3996,7 @@ function createViewports() {
     defaultOptions: { renderBackend: backend, background: [0, 0, 0] },
   };
   try {
+    renderingEngine = new RenderingEngine(RENDERING_ENGINE_ID);
     renderingEngine.enableElement(axialOptions);
   } catch (error) {
     // 这一页拿不到 WebGL（常见于同进程别的页面刚把上下文弄丢）时退回 CPU
@@ -3866,6 +4040,33 @@ function destroyToolGroups() {
   });
 }
 
+// WindowLevelTool also calls render() on every viewport sharing a volume,
+// including 3D. Our VOI listener already schedules the other slices and the
+// debounced Auto TF. Keep Cornerstone's range math (including scaled PET).
+class SliceWindowLevelTool extends WindowLevelTool {
+  mouseDragCallback(event) {
+    const { element, deltaPoints } = event.detail;
+    if (displayLayers.drag(deltaPoints.canvas,element.clientHeight)) return;
+    const viewport = renderingEngine?.getViewports().find(v => v.element === element);
+    const volumeId = viewport?.getVolumeId?.();
+    if (!volumeId || !volume3dReady || !MPR_VIEWPORT_IDS.includes(viewport.id)) {
+      return super.mouseDragCallback(event);
+    }
+    const props = viewport.getProperties();
+    const descriptor = csUtilities.getScalingDescriptor(viewport, volumeId);
+    const args = {
+      viewport, volumeId, deltaPointsCanvas: deltaPoints.canvas,
+      lower: props.voiRange.lower, upper: props.voiRange.upper,
+    };
+    const voiRange = descriptor?.modality === 'PT' && descriptor.isPreScaled
+      ? this.getPTScaledNewRange({ ...args, isPreScaled: true, clientHeight: element.clientHeight })
+      : this.getNewRange({ ...args, voiLutFunction: props.VOILUTFunction });
+    if (voiRange.lower >= voiRange.upper) return;
+    viewport.setProperties({ voiRange });
+    viewport.render();
+  }
+}
+
 function createToolGroups(enableCrosshairs = crosshairsEnabled) {
   const existingToolGroup2D = ToolGroupManager.getToolGroup(TOOL_GROUP_2D);
   if (existingToolGroup2D) {
@@ -3879,7 +4080,7 @@ function createToolGroups(enableCrosshairs = crosshairsEnabled) {
   if (!toolsRegistered) {
     addTool(StackScrollTool);
     addTool(CrosshairsTool);
-    addTool(WindowLevelTool);
+    addTool(SliceWindowLevelTool);
     addTool(ZoomTool);
     addTool(PanTool);
     addTool(TrackballRotateTool);
@@ -4105,7 +4306,7 @@ function watchVolumeLoadProgress(volume, totalFrames, token = dataLoadToken) {
     }
     const voiInfo = applyPresetToVolumeViewports(activePreset);
     resetVolumeViewportCameras();
-    fitMprCamerasAfterLayout();
+    scheduleFitViewport();
     const layout = document.getElementById('viewportGrid')?.getAttribute('data-layout');
     if (layout === 'mpr' || layout === 'four' || layout === '3d') {
       safeRenderViewports(MPR_VIEWPORT_IDS);
@@ -4228,6 +4429,7 @@ async function loadDicomData(sortedSeries) {
 
   hasData = true;
   applyStudyMetaFromSeries(sortedSeries);
+  startLayers(currentStudyMeta.seriesDescription || 'DICOM');
   if (expanded.sliceInfos.length) {
     currentSliceInfos = expanded.sliceInfos;
     renderSliceList(0);
@@ -4629,7 +4831,7 @@ function nudgeAxisAlignedNiftiAffine(buffer) {
 // 宿主给的体数据地址一律先整份取回做成 blob，再交给 NIfTI 加载器。
 // 原因：加载器解析头信息时会发 Range 请求，而 .nii.gz 是 gzip 流——只取前
 // 几百字节是截断的流，解压直接 "unexpected EOF"。整份取回后按本地文件处理。
-async function fetchVolumeObjectUrl(url) {
+async function fetchVolumeObjectUrl(url, geometry) {
   const target = absoluteUrl(url || '');
   if (!target) throw new Error('体数据地址为空');
   const response = await fetch(target, { cache: 'no-store' });
@@ -4646,7 +4848,11 @@ async function fetchVolumeObjectUrl(url) {
       new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))
     ).arrayBuffer();
   }
-  nudgeAxisAlignedNiftiAffine(buffer);
+  const originalHeader = buffer.slice(0,544);
+  if (nudgeAxisAlignedNiftiAffine(buffer)) {
+    const reader = NiftiReader.default || NiftiReader;
+    geometry.original = niftiToLps(reader.readHeader(originalHeader));
+  }
   return URL.createObjectURL(new Blob([buffer], { type: 'application/octet-stream' }));
 }
 
@@ -5004,19 +5210,21 @@ async function displayVolumeOnAxial(volumeId, options = {}) {
       volume.load?.();
     setStatus('正在加载原图切片...');
     await waitForVolumeReady(volume, options.loadToken);
+    if (!isLoadTokenCurrent(options.loadToken)) return;
+  }
+  // Both legacy VolumeViewport and PlanarViewport need a live VTK renderer.
+  // Fall back before destroying the only usable slice viewport.
+  if (!useGpuRendering) return restoreCpuStack('WebGL2 不可用');
+  if (gpuProfile.maxTextureSize && volume?.dimensions?.some(n => n > gpuProfile.maxTextureSize)) {
+    return restoreCpuStack('超过显卡纹理上限');
   }
   try {
-    renderingEngine.disableElement(VIEWPORT_IDS.AXIAL);
-  } catch {
-    /* ignore */
+    enableOrthographicAxial();
+    await setVolumesForViewports(renderingEngine, volumeInputsFor(volumeId), [VIEWPORT_IDS.AXIAL]);
+  } catch (error) {
+    if (!isWebGlRenderError(error)) throw error;
+    return restoreCpuStack(error);
   }
-  enableOrthographicViewport(
-    VIEWPORT_IDS.AXIAL,
-    'viewport-axial',
-    Enums.OrientationAxis.AXIAL,
-    Enums.RenderBackends.GPU
-  );
-  await setVolumesForViewports(renderingEngine, volumeInputsFor(volumeId), [VIEWPORT_IDS.AXIAL]);
   applyPresetToVolumeViewports(activePreset);
   try {
     renderingEngine.getViewport(VIEWPORT_IDS.AXIAL)?.resetCamera?.({
@@ -5045,149 +5253,80 @@ async function displayVolumeOnAxial(volumeId, options = {}) {
 
 
 // ============================================================
-// 对比层：把第二份同空间体数据作为半透明叠加挂到 MPR 三个视口
-// ------------------------------------------------------------
-// 用于「配准前后 / T1 vs T2」这类同网格对比：主序列保持原样，第二份体数据
-// 作为一个额外的 volume actor 挂进同一组视口，靠 actor opacity 混合。
-// 只有维度一致（同一空间、同一网格）才允许叠加，避免把不同检查糊在一起。
-// ============================================================
-function compareActive() {
-  return !!(compareVolumeId && compareVisible);
+// The reference actor owns all tools, MPR navigation and 3D rendering.
+function volumeInputsFor(volumeId) {
+  return [{ volumeId }];
 }
 
-function compareVolumeInput() {
-  return { volumeId: compareVolumeId, actorUID: COMPARE_ACTOR_UID };
+function sliceViewports() {
+  return MPR_VIEWPORT_IDS.map(id => renderingEngine?.getViewport(id)).filter(Boolean);
 }
 
-/** 2D MPR 的叠加透明度走体渲染的 scalar opacity（transfer function），
- *  vtkVolume 的 actor opacity 在体渲染里不生效。 */
-function applyCompareOpacityToViewports() {
-  COMPARE_VIEWPORT_IDS.forEach((viewportId) => {
-    const viewport = renderingEngine?.getViewport?.(viewportId);
-    if (!viewport || isStackViewport(viewport) || !compareVolumeId) return;
-    try {
-      viewport.setProperties?.(
-        { colormap: { opacity: compareOpacity } },
-        compareVolumeId
-      );
-    } catch (error) {
-      console.warn('[MedViewer] 对比层透明度设置失败:', error);
-    }
-  });
-}
-
-function volumeInputsFor(primaryId) {
-  const inputs = [{ volumeId: primaryId || currentVolumeId }];
-  if (compareActive()) inputs.push(compareVolumeInput());
-  return inputs;
-}
-
-async function mountVolumeInputs(viewportIds) {
-  if (!renderingEngine || !currentVolumeId) return;
-  const ids = (viewportIds || []).filter((id) => {
-    const viewport = renderingEngine.getViewport(id);
-    return viewport && !isStackViewport(viewport);
-  });
-  if (!ids.length) return;
-  await setVolumesForViewports(renderingEngine, volumeInputsFor(currentVolumeId), ids);
-  applyPresetToVolumeViewports(activePreset);
-  if (compareActive()) applyCompareOpacityToViewports();
-  safeRenderViewports(ids);
-}
-
-async function loadCompareVolume(file) {
-  if (!file) throw new Error('对比序列为空');
-  const hostUrl = isMgzFile(file) ? '' : niftiFileUrl(file);
-  let objectUrl = hostUrl;
-  if (objectUrl && /^https?:/i.test(objectUrl)) {
-    try {
-      objectUrl = await fetchVolumeObjectUrl(objectUrl);
-    } catch (error) {
-      console.warn('[MedViewer] 对比序列预取失败，回退直连:', error?.message || error);
-      objectUrl = hostUrl;
-    }
-  }
-  if (!objectUrl) objectUrl = await createLocalNiftiUrl(file);
-  if (!objectUrl) throw new Error('对比序列地址无效');
-
-  setStatus(`正在读取对比序列: ${file.name || ''}...`);
-  const imageIds = await createNiftiImageIdsAndCacheMetadata({ url: objectUrl });
-  if (!imageIds?.length) throw new Error('对比序列没有可显示的切片');
-  const volumeId = `${VOLUME_ID_PREFIX}_CMP_${Date.now()}`;
-  const volume = await volumeLoader.createAndCacheVolume(volumeId, { imageIds });
-  volume.autoRenderOnLoad = false;
-  if (!volume.loadStatus) volume.loadStatus = {};
-  volume.load?.();
-  await waitForVolumeReady(volume);
-
-  const primaryDims = currentVolume?.dimensions;
-  const compareDims = volume?.dimensions;
-  if (primaryDims && compareDims
-      && (primaryDims[0] !== compareDims[0]
-        || primaryDims[1] !== compareDims[1]
-        || primaryDims[2] !== compareDims[2])) {
-    throw new Error(
-      `对比序列尺寸 ${compareDims.join('x')} 与主序列 ${primaryDims.join('x')} 不一致，`
-      + '需先配准到同一网格'
-    );
-  }
-
-  compareVolumeId = volumeId;
-  compareVolume = volume;
-  compareSourceName = String(file.name || '对比序列');
-  compareVisible = true;
-  return true;
-}
-
-async function enableCompare(file, { silent = false } = {}) {
+function applyReferenceStyle(layer) {
+  lastVoiRange = layer.range;
+  const interpolationType = layer.interpolate ? Enums.InterpolationType.LINEAR : Enums.InterpolationType.NEAREST;
+  voiSyncGuard = true;
   try {
-    await loadCompareVolume(file);
-    await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
-    renderComparePanel();
-    if (!silent) {
-      setStatus(
-        `已叠加对比序列: ${compareSourceName}（透明度 ${Math.round(compareOpacity * 100)}%）`,
-        'success'
-      );
+    for (const vp of sliceViewports()) {
+      if (vp !== getAxialViewport() && !mprVolumesReady) continue;
+      const props = { voiRange: layer.range, interpolationType };
+      if (isStackViewport(vp)) vp.setProperties(props);
+      else vp.setProperties(props,currentVolumeId);
+      vp.render();
     }
-    return true;
-  } catch (error) {
-    console.warn('[MedViewer] 对比序列加载失败:', error);
-    compareVolumeId = null;
-    compareVolume = null;
-    compareSourceName = '';
-    renderComparePanel();
-    if (!silent) setStatus(`对比序列加载失败：${error?.message || error}`, 'error');
-    return false;
+  } finally {
+    voiSyncGuard = false;
   }
+  scheduleAutoVolumeTfRefresh();
 }
 
-async function setCompareVisible(on) {
-  compareVisible = !!on;
-  await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
-  renderComparePanel();
+async function loadOverlayData(file) {
+  let buffer = await readFileBuffer(file);
+  if (isNpyFile(file)) {
+    const parsed = parseNpyArray(buffer);
+    const { nx, ny, nz, pix } = npyGridSize(parsed.shape);
+    return {
+      dimensions: [nx,ny,nz], data: npyScalarForLocalVolume(parsed.data), slope: 1, intercept: 0,
+      toIndex: inverse([pix[0],0,0,0, 0,pix[1],0,0, 0,0,pix[2],0, 0,0,0,1]),
+    };
+  }
+  const reader = NiftiReader.default || NiftiReader;
+  if (reader.isCompressed(buffer)) buffer = asArrayBuffer(reader.decompress(buffer));
+  if (isMgzFile(file)) buffer = asArrayBuffer(mghToNiftiBytes(new Uint8Array(buffer)));
+  if (!reader.isNIFTI(buffer)) throw Error('需要 NIfTI、MGZ 或 NPY 体数据');
+  const header = reader.readHeader(buffer);
+  if (![2,4,8,16,64,256,512,768].includes(header.datatypeCode) || header.dims.slice(4).some(n => n > 1))
+    throw Error('叠图仅支持三维标量影像');
+  const dimensions = header.dims.slice(1,4);
+  const size = header.numBitsPerVoxel / 8;
+  const bytes = dimensions.reduce((n,v) => n*v,size);
+  const offset = header.vox_offset || (header.sizeof_hdr === 540 ? 544 : 352);
+  if (dimensions.some(v => v < 1) || offset < 0 || offset+bytes > buffer.byteLength)
+    throw Error('图层体素数据不完整');
+  const image = buffer.slice(offset,offset+bytes);
+  if (!header.littleEndian && size > 1) {
+    const raw = new Uint8Array(image);
+    for (let i = 0; i < bytes; i += size) raw.subarray(i,i+size).reverse();
+  }
+  const slope = Number.isFinite(header.scl_slope) && header.scl_slope || 1;
+  return {
+    dimensions, data: niftiTypedArray(header.datatypeCode,image), slope,
+    intercept: header.scl_slope && Number.isFinite(header.scl_inter) ? header.scl_inter : 0,
+    toIndex: inverse(niftiToLps(header)),
+  };
 }
 
-function setCompareOpacity(value) {
-  compareOpacity = Math.max(0.05, Math.min(0.95, Number(value) || 0.45));
-  applyCompareOpacityToViewports();
-  COMPARE_VIEWPORT_IDS.forEach((viewportId) => {
-    renderingEngine?.getViewport?.(viewportId)?.render?.();
-  });
-  renderComparePanel();
-}
-
-async function clearCompare() {
-  const removed = compareSourceName;
-  compareVolumeId = null;
-  compareVolume = null;
-  compareSourceName = '';
-  renderComparePanel();
-  await mountVolumeInputs(COMPARE_VIEWPORT_IDS);
-  if (removed) setStatus(`已关闭对比层: ${removed}`, 'success');
+function startLayers(name,files = []) {
+  compareEntries = files;
+  const range = getAxialViewport()?.getProperties?.()?.voiRange || lastVoiRange || getPresetVoiRange(PRESETS.soft);
+  displayLayers.start(name,range,files,referenceTransform);
+  refreshSeriesStrip();
 }
 
 function findCompareEntry(path) {
+  const source = String(path || '').replaceAll('\\','/').toLowerCase();
+  const exact = compareEntries.find(file => file.relativePath && source.endsWith('/'+file.relativePath.replaceAll('\\','/').toLowerCase()));
+  if (exact) return exact;
   const base = String(path || '').split(/[\\/]/).pop().toLowerCase();
   if (!base) return null;
   return compareEntries.find((file) => {
@@ -5205,68 +5344,8 @@ async function fuseSeriesByPath(path) {
     setStatus('这个序列不在当前会话里，先打开主序列再点叠加', 'error');
     return false;
   }
-  if (entry.name && entry.name === compareSourceName) {
-    await clearCompare();
-    return true;
-  }
-  return enableCompare(entry);
-}
-
-function ensureComparePanel() {
-  if (typeof document === 'undefined' || document.getElementById('compareCard')) return;
-  const left = document.querySelector('.main .left');
-  if (!left) return;
-  const titles = Array.prototype.slice.call(left.querySelectorAll('.panel-title'));
-  const maskTitle = titles.find((el) => String(el.textContent || '').indexOf('Mask') >= 0);
-  if (!maskTitle) return;
-  const panel = document.createElement('div');
-  panel.className = 'compare-panel';
-  panel.id = 'comparePanel';
-  panel.innerHTML =
-    '<div class="compare-panel-head">'
-    + '<span class="panel-title">对比层 <span class="compare-badge" id="compareBadge" hidden>叠加中</span></span>'
-    + '</div>'
-    + '<div class="compare-empty" id="compareEmpty">把配准后的第二份序列拖进窗口（或一次拖入两张），也可让智能体 add 进来；同网格才会融合</div>'
-    + '<div class="compare-card" id="compareCard" hidden>'
-    + '  <div class="compare-card-head">'
-    + '    <span class="compare-name" id="compareName"></span>'
-    + '    <span class="strip-del" id="compareRemove" role="button" title="关闭对比层">×</span>'
-    + '  </div>'
-    + '  <label class="compare-row"><input type="checkbox" id="compareVisible" checked> 显示对比层</label>'
-    + '  <label class="compare-row"><span>透明度</span>'
-    + '    <input type="range" id="compareOpacity" min="5" max="95" step="5" value="45">'
-    + '    <b id="compareOpacityValue">45%</b></label>'
-    + '</div>';
-  maskTitle.parentNode.insertBefore(panel, maskTitle);
-
-  panel.querySelector('#compareVisible')?.addEventListener('change', (event) => {
-    setCompareVisible(!!event.target.checked);
-  });
-  panel.querySelector('#compareOpacity')?.addEventListener('input', (event) => {
-    setCompareOpacity(Number(event.target.value) / 100);
-  });
-  panel.querySelector('#compareRemove')?.addEventListener('click', () => clearCompare());
-}
-
-function renderComparePanel() {
-  ensureComparePanel();
-  const card = document.getElementById('compareCard');
-  if (!card) return;
-  const on = !!compareVolumeId;
-  card.hidden = !on;
-  const empty = document.getElementById('compareEmpty');
-  if (empty) empty.hidden = on;
-  const badge = document.getElementById('compareBadge');
-  if (badge) badge.hidden = !on;
-  if (!on) return;
-  const name = document.getElementById('compareName');
-  if (name) name.textContent = compareSourceName;
-  const vis = document.getElementById('compareVisible');
-  if (vis) vis.checked = compareVisible;
-  const op = document.getElementById('compareOpacity');
-  if (op) op.value = String(Math.round(compareOpacity * 100));
-  const opv = document.getElementById('compareOpacityValue');
-  if (opv) opv.textContent = `${Math.round(compareOpacity * 100)}%`;
+  await displayLayers.add(entry);
+  return true;
 }
 
 async function loadNpyFile(file) {
@@ -5491,18 +5570,14 @@ async function loadNiftiFile(file) {
   const loadToken = beginDataLoad();
   setStatus(`正在读取 NIfTI: ${file.name}...`);
 
-  if (currentNiftiObjectUrl) {
-    URL.revokeObjectURL(currentNiftiObjectUrl);
-    currentNiftiObjectUrl = null;
-  }
-
-  // MGZ 不是 NIfTI，必须转码后走 blob；置空 hostUrl 让下面的清理逻辑按本地 blob 处理
+  // MGZ 必须转码后走 blob。
   const hostUrl = isMgzFile(file) ? '' : niftiFileUrl(file);
+  const geometry = {};
   let objectUrl = hostUrl;
   if (objectUrl && /^https?:/i.test(objectUrl)) {
     // 整份取回：加载器解析头信息时会发 Range，gzip 被截断会 “unexpected EOF”
     try {
-      objectUrl = await fetchVolumeObjectUrl(objectUrl);
+      objectUrl = await fetchVolumeObjectUrl(objectUrl,geometry);
     } catch (error) {
       console.warn('[MedViewer] 体数据预取失败，回退直连 URL:', error?.message || error);
       objectUrl = hostUrl;
@@ -5513,10 +5588,10 @@ async function loadNiftiFile(file) {
     throw new Error(`无法构造 NIfTI 地址: ${file?.name || ''}`);
   }
   if (!isLoadTokenCurrent(loadToken)) {
-    if (!hostUrl && String(objectUrl).startsWith('blob:')) URL.revokeObjectURL(objectUrl);
+    if (objectUrl !== hostUrl && String(objectUrl).startsWith('blob:')) URL.revokeObjectURL(objectUrl);
     return;
   }
-  if (!hostUrl && String(objectUrl).startsWith('blob:')) currentNiftiObjectUrl = objectUrl;
+  if (objectUrl !== hostUrl && String(objectUrl).startsWith('blob:')) currentNiftiObjectUrl = objectUrl;
 
   try {
     setStatus('正在解析 NIfTI 头信息...');
@@ -5526,6 +5601,14 @@ async function loadNiftiFile(file) {
       throw new Error('NIfTI 文件中没有可显示的切片');
     }
 
+    const nifti = metaData.get('niftiHeader',imageIds[0]);
+    const matrix = niftiToLps(nifti.header || nifti);
+    if (geometry.original) referenceTransform = referenceCorrection(geometry.original,matrix);
+    imageIds.forEach((id,k) => {
+      const type = 'imagePlaneModule';
+      const metadata = { ...metaData.get(type,id), ...planeGeometry(matrix,k) };
+      csUtilities.genericMetadataProvider.add(id,{ type, metadata });
+    });
     setStatus('正在显示 NIfTI...');
     const volumeId = `${VOLUME_ID_PREFIX}_NIFTI_${Date.now()}`;
     currentVolumeId = volumeId;
@@ -5579,7 +5662,7 @@ async function loadNiftiFile(file) {
       'success'
     );
   } catch (error) {
-    if (!hostUrl && String(objectUrl).startsWith('blob:')) {
+    if (objectUrl !== hostUrl && String(objectUrl).startsWith('blob:')) {
       URL.revokeObjectURL(objectUrl);
       if (currentNiftiObjectUrl === objectUrl) {
         currentNiftiObjectUrl = null;
@@ -5634,56 +5717,37 @@ function resetVolumeViewportCameras() {
 }
 
 let lastEngineResizeKey = '';
+let fitFrame = 0;
 
-/**
- * renderingEngine.resize 会重建离屏 canvas / 重新分配 GPU 纹理，代价不低。
- * 窗口尺寸没变时（例如只是重新适配相机）没必要每帧都 resize。
- */
-function resizeEngineIfNeeded(force = false) {
+// Host timers, ResizeObserver and fullscreen all converge here. A fit request
+// for unchanged geometry must never undo a user's zoom, pan or slice selection.
+function resizeEngineIfNeeded() {
   if (!renderingEngine) return;
   const grid = document.getElementById('viewportGrid');
-  const dpr = Number(window.devicePixelRatio) || 1;
-  const key = `${currentViewerLayout}|${grid?.clientWidth || 0}x${grid?.clientHeight || 0}@${dpr}`;
-  if (!force && key === lastEngineResizeKey) return;
-  lastEngineResizeKey = key;
+  if (!grid?.clientWidth || !grid.clientHeight) return;
+  const key = [currentViewerLayout, grid.clientWidth, grid.clientHeight, window.devicePixelRatio].join('|');
+  if (key === lastEngineResizeKey) return;
   renderingEngine.resize(true, false);
+  lastEngineResizeKey = key;
+  ensureVolume3DCanvasCopyMode();
+  scheduleHudRefresh();
 }
 
 function fitEnabledViewports() {
-  if (!renderingEngine) return;
   try {
     resizeEngineIfNeeded();
   } catch (error) {
     console.warn('fit resize 失败:', error);
-    if (isWebGlRenderError(error)) {
-      disableVolume3D(error.message || '自适应窗口时 WebGL 异常');
-    }
+    if (isWebGlRenderError(error)) disableVolume3D(error.message || '自适应窗口时 WebGL 异常');
   }
-  if (!hasData) return;
-  const ids = enabledViewportIds();
-  ids.forEach((viewportId) => {
-    resetViewportCamera(renderingEngine.getViewport(viewportId));
-  });
-  if (ids.length) safeRenderViewports(ids);
-  refreshHud();
 }
 
 function scheduleFitViewport() {
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      fitEnabledViewports();
-      setTimeout(fitEnabledViewports, 80);
-      setTimeout(fitEnabledViewports, 280);
-    });
+  if (fitFrame) return;
+  fitFrame = requestAnimationFrame(() => {
+    fitFrame = 0;
+    fitEnabledViewports();
   });
-}
-
-function fitMprCameras() {
-  fitEnabledViewports();
-}
-
-function fitMprCamerasAfterLayout() {
-  scheduleFitViewport();
 }
 
 function hasValidCameraVector(value) {
@@ -5717,22 +5781,6 @@ async function waitForMprCameras(timeoutMs = 3000) {
 // setProperties 会同步触发目标视口的 VOI_MODIFIED，用 guard 防止来回递归。
 // ============================================================
 let voiSyncGuard = false;
-let pendingVoiSyncViews = new Set();
-let voiSyncRenderRaf = 0;
-
-// 一次拖动可能在同一帧里来好几个 VOI_MODIFIED。目标视口只补一次渲染，
-// 避免拖动 W/L 时一帧渲染三遍。
-function scheduleVoiSyncRender(viewportIds) {
-  viewportIds.forEach((viewportId) => pendingVoiSyncViews.add(viewportId));
-  if (voiSyncRenderRaf) return;
-  voiSyncRenderRaf = requestAnimationFrame(() => {
-    voiSyncRenderRaf = 0;
-    const ids = Array.from(pendingVoiSyncViews);
-    pendingVoiSyncViews.clear();
-    if (ids.length) safeRenderViewports(ids);
-  });
-}
-
 function syncMprVoiRange(sourceViewportId, range) {
   if (voiSyncGuard || !renderingEngine) return;
   if (!range || range.lower == null || range.upper == null) return;
@@ -5757,14 +5805,17 @@ function syncMprVoiRange(sourceViewportId, range) {
   } finally {
     voiSyncGuard = false;
   }
-  if (changed.length) scheduleVoiSyncRender(changed);
+  // Cornerstone already batches renderViewports in a Set for the next frame.
+  if (changed.length) safeRenderViewports(changed);
 }
 
 function applyPresetToVolumeViewports(presetName) {
   if (!renderingEngine || !currentVolumeId) return;
 
   const resolved = resolveVoiRange(presetName, currentVolume);
-  const { voiRange } = resolved;
+  const ref = displayLayers.reference;
+  const voiRange = ref?.custom ? ref.range : resolved.voiRange;
+  displayLayers.nativeRange(voiRange);
   if (voiRange) lastVoiRange = voiRange;
   if (resolved.mode === 'auto') {
     console.info('非 CT 动态范围，使用自动窗宽窗位:', resolved.scalar, resolved.label);
@@ -5777,7 +5828,7 @@ function applyPresetToVolumeViewports(presetName) {
       const viewport = renderingEngine.getViewport(viewportId);
       viewport?.setProperties?.({
         voiRange,
-        interpolationType: Enums.InterpolationType.LINEAR,
+        interpolationType: ref?.interpolate === false ? Enums.InterpolationType.NEAREST : Enums.InterpolationType.LINEAR,
       }, currentVolumeId);
     });
   } finally {
@@ -5807,6 +5858,10 @@ function log2DRenderBackends() {
 function applyPresetToViewports(presetName) {
   if (!hasData || !renderingEngine) return;
   activePreset = presetName;
+  if (displayLayers.reference) {
+    displayLayers.reference.custom = false;
+    displayLayers.reference.preset = null;
+  }
 
   const axial = getAxialViewport();
   if (isStackViewport(axial)) {
@@ -5872,7 +5927,7 @@ function shiftVolumeOpacityPoints(actor, shift) {
   nodes.forEach((node) => opacityFunction.addPoint(...node));
 }
 
-function setVolumeRenderingQuality(actor, quality = gpuProfile.quality) {
+function setVolumeRenderingQuality(actor, quality = gpuProfile.quality, options = {}) {
   const mapper = actor?.getMapper?.();
   const imageData = mapper?.getInputData?.();
   const dimensions = imageData?.getDimensions?.();
@@ -5885,11 +5940,11 @@ function setVolumeRenderingQuality(actor, quality = gpuProfile.quality) {
     actor.getProperty().setInterpolationTypeToNearest();
   }
 
-  const diagonal = Math.hypot(
-    dimensions[0] * spacing[0],
-    dimensions[1] * spacing[1],
-    dimensions[2] * spacing[2]
-  );
+  // Match vtkOpenGLVolumeMapper's world bounds for oblique acquisitions.
+  const bounds = imageData.getBounds?.();
+  const diagonal = bounds?.length === 6 && bounds.every(Number.isFinite)
+    ? Math.hypot(bounds[1]-bounds[0], bounds[3]-bounds[2], bounds[5]-bounds[4])
+    : Math.hypot(...Array.from(dimensions, (n,i) => n*spacing[i]));
   // quality > 1 时加密采样；quality < 1 时拉大步长，显著降低核显压力。
   let sampleDistance = (spacing[0] + spacing[1] + spacing[2]) / 3;
   if (quality > 1) {
@@ -5897,12 +5952,15 @@ function setVolumeRenderingQuality(actor, quality = gpuProfile.quality) {
   } else if (quality > 0 && quality < 1) {
     sampleDistance /= quality; // e.g. 0.5 → 2× 步长；0.25 → 4× 步长
   }
-  // 按档位 + 目标 quality 限制每条射线上的最大采样数，避免核显 shader 超时
-  let maxSamplesCap = gpuProfile.tier === 'high' ? 2000 : gpuProfile.tier === 'medium' ? 900 : 500;
-  if (quality <= 0.25) maxSamplesCap = Math.min(maxSamplesCap, 280);
-  else if (quality <= 0.35) maxSamplesCap = Math.min(maxSamplesCap, 360);
-  else if (quality <= 0.5) maxSamplesCap = Math.min(maxSamplesCap, 480);
-  else if (quality <= 0.75) maxSamplesCap = Math.min(maxSamplesCap, 700);
+  // 按档位 + 目标 quality 限制每条射线上的最大采样数，避免核显 shader 超时。
+  // 静止帧（still）允许比交互帧多采一些样，画面更干净（Slicer 也是交互粗、
+  // 松手后用 Still 质量重绘）。
+  // 最大采样数只做“别把 shader 跑爆”的上限；交互/静止用同一个上限，
+  // 避免 sampleDistance 切到 still 档后 maxSamples 还停在交互档（会截断射线、
+  // 3D 变空白并刷 "required steps > maximum" 警告）。
+  const maxSamplesCap = gpuProfile.tier === 'high' ? 2200
+    : gpuProfile.tier === 'medium' ? 1400
+      : 700;
 
   const maxSamples = Math.min(maxSamplesCap, Math.ceil(diagonal / sampleDistance) + 1);
   sampleDistance = Math.max(sampleDistance, diagonal / Math.max(1, maxSamples - 1));
@@ -5910,6 +5968,123 @@ function setVolumeRenderingQuality(actor, quality = gpuProfile.quality) {
   mapper.setSampleDistance?.(sampleDistance);
   // 部分 VTK 版本支持自动调节；有则打开，进一步压峰值
   mapper.setAutoAdjustSampleDistances?.(true);
+}
+
+/** 静止帧用的 quality：比交互档更细，但仍在核显能单帧画完的范围内。 */
+function stillVolumeQuality() {
+  if (gpuProfile.tier === 'high') return 2.2;
+  if (gpuProfile.tier === 'medium') return 1.8;
+  return 0.7;
+}
+
+// ============================================================
+// 默认 3D 外观（3D Slicer「不选预设」时的那套）
+// ------------------------------------------------------------
+// Slicer 开启 Volume Rendering 但没选预设时，会把 2D 的窗宽窗位/阈值抄成
+// 灰度颜色函数 + 线性不透明度（见 vtkSlicerVolumeRenderingLogic 的
+// SetWindowLevelToVolumeProp / SetThresholdToVolumeProp），可见范围整体作为
+// 表面渲染。对配准 b0 这类「背景为 0、FOV 内就是脑」的数据特别合适。
+// 我们这里对非 CT 数据默认用它，并且 2D 拖 W/L 后自动跟着重建。
+// ============================================================
+
+function volumeLooksLikeCT(volume = currentVolume) {
+  const scalar = getVolumeScalarRange(volume);
+  if (!scalar) return true;
+  const modality = String(currentStudyMeta?.modality || '').toUpperCase();
+  return modality === 'CT' || scalar.min <= -200 || (scalar.min < -20 && scalar.max >= 800);
+}
+
+function pickDefaultVolumeRenderingPreset(volume = currentVolume) {
+  return volumeLooksLikeCT(volume) ? DEFAULT_VOLUME_PRESET : AUTO_VOLUME_PRESET;
+}
+
+/// 换新体数据时给一个合适的默认外观；用户在本卷里手动选过就不覆盖。
+function ensureDefaultVolumeRenderingPreset() {
+  if (!currentVolumeId) return;
+  if (volumePresetDefaultForVolumeId === currentVolumeId) return;
+  volumePresetDefaultForVolumeId = currentVolumeId;
+  volumePresetUserChosen = false;
+  activeVolumeRenderingPreset = pickDefaultVolumeRenderingPreset(currentVolume);
+  syncVolumePresetSelect();
+}
+
+function currentVolumeDisplayVoi() {
+  const axial = getAxialViewport();
+  try {
+    const props = axial?.getProperties?.() || {};
+    const range = props.voiRange || props.VOIRange;
+    if (range?.lower != null && range?.upper != null) {
+      return { lower: range.lower, upper: range.upper };
+    }
+  } catch {
+    /* ignore */
+  }
+  if (lastVoiRange?.lower != null && lastVoiRange?.upper != null) {
+    return { lower: lastVoiRange.lower, upper: lastVoiRange.upper };
+  }
+  const scalar = getVolumeScalarRange(currentVolume);
+  return scalar ? { lower: scalar.min, upper: scalar.max } : null;
+}
+
+function applyDefaultVolumeTransferFunction(actor) {
+  if (!actor) return false;
+  const property = actor.getProperty?.();
+  const color = property?.getRGBTransferFunction?.(0);
+  const opacity = property?.getScalarOpacity?.(0);
+  if (!color || !opacity) return false;
+  const voi = currentVolumeDisplayVoi();
+  if (!voi || !Number.isFinite(voi.lower) || !Number.isFinite(voi.upper) || !(voi.upper > voi.lower)) {
+    return false;
+  }
+  // 直接跟随 2D 窗宽窗位：黑点=window 下界、白点=window 上界；
+  // 不透明度从窗口 35% 处开始、85% 处饱和——噪声被压掉，拖 W/L 3D 会立刻变。
+  const lower = voi.lower;
+  const upper = voi.upper;
+  const span = upper - lower;
+  const opacityStart = lower + span * 0.35;
+  const opacityFull = lower + span * 0.85;
+
+  color.removeAllPoints?.();
+  color.addRGBPoint?.(lower, 0, 0, 0);
+  color.addRGBPoint?.(upper, 1, 1, 1);
+
+  opacity.removeAllPoints?.();
+  opacity.addPoint?.(opacityStart, 0);
+  opacity.addPoint?.(opacityFull, 1);
+  opacity.addPoint?.(upper + Math.max(1e-3, span * 0.15), 1);
+
+  property.setUseGradientOpacity?.(0, false);
+  property.setInterpolationTypeToLinear?.();
+  property.setShade?.(true);
+  property.setAmbient?.(0.2);
+  property.setDiffuse?.(0.8);
+  property.setSpecular?.(0.1);
+  property.setSpecularPower?.(10);
+  actor.modified?.();
+  return true;
+}
+
+/// W/L 变化后，如果 3D 外观是「默认」，重建 TF 并补一帧静止高质量。
+function scheduleAutoVolumeTfRefresh() {
+  if (activeVolumeRenderingPreset !== AUTO_VOLUME_PRESET) return;
+  if (!hasData || !renderingEngine || !volume3DEnabled || !volume3dReady) return;
+  if (autoVolumeTfTimer) clearTimeout(autoVolumeTfTimer);
+  autoVolumeTfTimer = setTimeout(() => {
+    autoVolumeTfTimer = 0;
+    if (activeVolumeRenderingPreset !== AUTO_VOLUME_PRESET) return;
+    const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
+    const actor = getPrimaryVolumeActor(viewport3D);
+    if (!actor) return;
+    if (!applyDefaultVolumeTransferFunction(actor)) return;
+    if (activeVolumeOpacityShift) shiftVolumeOpacityPoints(actor, activeVolumeOpacityShift);
+    if (volumePointerDown) {
+      safeRenderViewports([VIEWPORT_IDS.D3]);
+      return;
+    }
+    setVolumeRenderingQuality(actor, stillVolumeQuality(), { still: true });
+    volume3DQualityState.still =
+      safeRenderViewports([VIEWPORT_IDS.D3], { onWebGlError: 'ignore' }) === true;
+  }, 220);
 }
 
 function setVolumeOpacityShift(value, announce = true, options = {}) {
@@ -5920,6 +6095,10 @@ function setVolumeOpacityShift(value, announce = true, options = {}) {
   if (!actor) return;
 
   // Slider only shifts the original CT transfer function, never the organ mask.
+  if (nextShift === activeVolumeOpacityShift) {
+    if (announce) setStatus(`3D 密度偏移: ${nextShift} HU`);
+    return;
+  }
   shiftVolumeOpacityPoints(actor, nextShift - activeVolumeOpacityShift);
   activeVolumeOpacityShift = nextShift;
   if (volumeShiftInput) volumeShiftInput.value = String(nextShift);
@@ -5937,9 +6116,426 @@ function setVolumeOpacityShift(value, announce = true, options = {}) {
 }
 
 function syncVolumePresetSelect() {
-  if (!volumePresetSelect) return;
-  if (VOLUME_RENDERING_PRESETS[activeVolumeRenderingPreset])
+  if (volumePresetSelect && VOLUME_RENDERING_PRESETS[activeVolumeRenderingPreset])
     volumePresetSelect.value = activeVolumeRenderingPreset;
+  if (volumeBlendModeSelect && hasBlendMode(activeBlendMode))
+    volumeBlendModeSelect.value = activeBlendMode;
+  updateVolumePresetGridActive();
+}
+
+function volumePresetThumbUrl(name) {
+  // 页面地址是 /cornerstone3d/index.html（宿主）或 /（本地 dist），相对路径都对
+  return `presets/${name}.png`;
+}
+
+function populateVolumePresetControls() {
+  const allPresets = [
+    { name: AUTO_VOLUME_PRESET, label: AUTO_VOLUME_PRESET_LABEL },
+  ].concat(VOLUME_PRESETS);
+  if (volumePresetSelect && volumePresetSelect.options.length !== allPresets.length) {
+    volumePresetSelect.innerHTML = '';
+    allPresets.forEach((preset) => {
+      const option = document.createElement('option');
+      option.value = preset.name;
+      option.textContent = preset.label;
+      option.title = preset.name;
+      volumePresetSelect.appendChild(option);
+    });
+  }
+  if (volumeBlendModeSelect && volumeBlendModeSelect.options.length === 0) {
+    [['composite', '合成'], ['mip', 'MIP'], ['minip', 'MinIP']].forEach(([value, text]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      volumeBlendModeSelect.appendChild(option);
+    });
+  }
+  syncVolumePresetSelect();
+}
+
+function ensureVolumePresetPanel() {
+  if (volumePresetPanel) return volumePresetPanel;
+  const host = document.getElementById('container-3d');
+  if (!host) return null;
+  const panel = document.createElement('div');
+  panel.id = 'volumePresetPanel';
+  panel.className = 'volume-preset-panel';
+  panel.hidden = true;
+
+  const head = document.createElement('div');
+  head.className = 'volume-preset-panel-head';
+  const title = document.createElement('span');
+  title.textContent = '3D 外观预设';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'volume-preset-panel-close';
+  close.title = '关闭';
+  close.textContent = '×';
+  close.addEventListener('click', () => setVolumePresetPanelOpen(false));
+  head.appendChild(title);
+  head.appendChild(close);
+  panel.appendChild(head);
+
+  const tabs = document.createElement('div');
+  tabs.className = 'volume-categories';
+  head.insertBefore(tabs,close);
+  const grid = document.createElement('div');
+  grid.className = 'volume-preset-grid';
+  const gridPresets = [
+    { name: AUTO_VOLUME_PRESET, label: AUTO_VOLUME_PRESET_LABEL, auto: true },
+  ].concat(VOLUME_PRESETS);
+  const categories = {
+    '常用': ['Auto','CT-AAA2','CT-Bone','CT-Cardiac','CT-Lung','CT-Chest-Vessels','MR-Default','CT-MIP'],
+    'CT 组织': ['CT-AAA','CT-AAA2','CT-Chest-Contrast-Enhanced','CT-Fat','CT-Lung','CT-Air','CT-Muscle','CT-Soft-Tissue','CT-MIP','CT-X-ray'],
+    '心血管': gridPresets.filter(p => /Cardiac|Vessels|Arteries|Vasculature/.test(p.name)).map(p=>p.name),
+    '骨骼': gridPresets.filter(p => /Bone|Skull/.test(p.name)).map(p=>p.name),
+    'MR / 其他': gridPresets.filter(p => /^(MR|DTI|US)/.test(p.name)).map(p=>p.name),
+    '全部': gridPresets.map(p=>p.name),
+  };
+  for (const [label,keys] of Object.entries(categories)) {
+    const tab = document.createElement('button');
+    tab.textContent = label;
+    tab.type = 'button';
+    tab.dataset.category = label;
+    tab.onclick = () => {
+      for (const b of tabs.children) b.setAttribute('aria-pressed',String(b === tab));
+      for (const card of grid.children) {
+        const index = keys.indexOf(card.dataset.preset);
+        card.hidden = index < 0;
+        card.style.order = index;
+      }
+      // Fit nine vascular previews on one row and balance ten tissue previews.
+      grid.dataset.count = String(keys.length);
+      grid.scrollTop = 0;
+    };
+    tabs.append(tab);
+  }
+  gridPresets.forEach((preset) => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'volume-preset-card';
+    card.dataset.preset = preset.name;
+    card.title = preset.auto ? preset.label : `${preset.name} · ${preset.label}`;
+    const thumb = document.createElement('img');
+    thumb.className = 'volume-preset-thumb';
+    thumb.alt = preset.name;
+    thumb.src = volumePresetThumbUrl(preset.name);
+    thumb.draggable = false;
+    card.appendChild(thumb);
+    const name = document.createElement('span');
+    name.className = 'volume-preset-name';
+    name.textContent = preset.auto ? '跟随窗宽窗位' : preset.label;
+    card.appendChild(name);
+    card.setAttribute('aria-label',card.title);
+    card.addEventListener('click', () => {
+      setVolumeRenderingPresetFromUi(preset.name);
+      updateVolumePresetGridActive();
+    });
+    grid.appendChild(card);
+  });
+  panel.appendChild(grid);
+  tabs.firstElementChild.click();
+  host.appendChild(panel);
+  volumePresetPanel = panel;
+  updateVolumePresetGridActive();
+  return panel;
+}
+
+function updateVolumePresetGridActive() {
+  if (!volumePresetPanel) return;
+  volumePresetPanel.querySelectorAll('.volume-preset-card').forEach((card) => {
+    const selected = card.dataset.preset === activeVolumeRenderingPreset;
+    card.classList.toggle('active',selected);
+    card.setAttribute('aria-pressed',String(selected));
+  });
+}
+
+function setVolumePresetPanelOpen(open) {
+  const next = !!open;
+  const panel = ensureVolumePresetPanel();
+  if (!panel) return;
+  volumePresetPanelOpen = next;
+  panel.hidden = !next;
+  if (volumePresetGridButton) volumePresetGridButton.classList.toggle('active', next);
+  if (next) {
+    updateVolumePresetGridActive();
+    const active = panel.querySelector('.volume-preset-card.active');
+    if (active?.hidden) panel.querySelector('[data-category="全部"]').click();
+    if (active) active.parentNode.scrollTop = Math.max(0,active.offsetTop-4);
+  }
+}
+
+function toggleVolumePresetPanel() {
+  setVolumePresetPanelOpen(!volumePresetPanelOpen);
+}
+
+function parsePresetNumbers(value) {
+  return String(value || '')
+    .trim()
+    .split(/\s+/)
+    .map((part) => Number(part))
+    .filter((part) => Number.isFinite(part));
+}
+
+/**
+ * 把 Slicer / VTK 的 volume property preset 写进 actor。
+ * colorTransfer / scalarOpacity 字符串第一个数是数值个数，其后是
+ * (标量, r, g, b) / (标量, alpha) 点；坐标就是标量本身（CT 即 HU），不做平移。
+ * 颜色和不透明度用同一套坐标——和 3D Slicer 选预设一致（Shift=0）。
+ */
+function applyVolumePresetToActor(actor, preset) {
+  if (!actor || !preset) return false;
+  const property = actor.getProperty?.();
+  if (!property) return false;
+  const color = property.getRGBTransferFunction?.(0);
+  const opacity = property.getScalarOpacity?.(0);
+  if (!color || !opacity) return false;
+
+  const ct = parsePresetNumbers(preset.colorTransfer);
+  color.removeAllPoints?.();
+  for (let i = 1; i + 3 < ct.length; i += 4) {
+    color.addRGBPoint?.(ct[i], ct[i + 1], ct[i + 2], ct[i + 3]);
+  }
+  const so = parsePresetNumbers(preset.scalarOpacity);
+  opacity.removeAllPoints?.();
+  for (let i = 1; i + 1 < so.length; i += 2) {
+    opacity.addPoint?.(so[i], so[i + 1]);
+  }
+
+  // vtk.js 只有梯度不透明度的 min/max 两端；Slicer 有几个预设是 3~5 个点，
+  // 取首尾两点保留「从最小值起 / 到最大值止」的语义。
+  const go = parsePresetNumbers(preset.gradientOpacity).slice(1);
+  const pairs = [];
+  for (let i = 0; i + 1 < go.length; i += 2) pairs.push([go[i], go[i + 1]]);
+  if (pairs.length && property.setUseGradientOpacity) {
+    const first = pairs[0];
+    const last = pairs[pairs.length - 1];
+    property.setUseGradientOpacity(0, true);
+    property.setGradientOpacityMinimumValue?.(0, first[0]);
+    property.setGradientOpacityMinimumOpacity?.(0, first[1]);
+    property.setGradientOpacityMaximumValue?.(0, Math.max(last[0], first[0]));
+    property.setGradientOpacityMaximumOpacity?.(0, last[1]);
+  } else {
+    property.setUseGradientOpacity?.(0, false);
+  }
+
+  if (preset.interpolation === '1') property.setInterpolationTypeToFastLinear?.();
+  else property.setInterpolationTypeToLinear?.();
+
+  property.setShade?.(preset.shade === '1');
+  property.setAmbient?.(Number(preset.ambient) || 0);
+  property.setDiffuse?.(Number(preset.diffuse) || 0);
+  property.setSpecular?.(Number(preset.specular) || 0);
+  property.setSpecularPower?.(Number(preset.specularPower) || 0);
+  actor.modified?.();
+  return true;
+}
+
+function hasBlendMode(mode) {
+  return typeof mode === 'string' && Object.prototype.hasOwnProperty.call(BLEND_MODES, mode);
+}
+
+function applyVolumeBlendModeToViewport(viewport3D, mode) {
+  if (!viewport3D) return false;
+  const blend = hasBlendMode(mode) ? BLEND_MODES[mode] : BLEND_MODES.composite;
+  // VolumeViewport3D.setBlendMode 是空实现（return null），直接设 mapper
+  const actor = getPrimaryVolumeActor(viewport3D);
+  const mapper = actor?.getMapper?.();
+  if (!mapper?.setBlendMode) return false;
+  mapper.setBlendMode(blend);
+  actor.modified?.();
+  return true;
+}
+
+// ==== 3D 标准视角 / 背景 / 静止帧质量 ====
+
+function volumeWorldBounds(volume) {
+  const dims = Array.from(volume?.dimensions || []).map(Number);
+  if (dims.length < 3 || dims.some((d) => !Number.isFinite(d) || d < 1)) return null;
+  const origin = volume.origin || [0, 0, 0];
+  const direction = volume.direction || [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const spacing = volume.spacing || [1, 1, 1];
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  [0, dims[0] - 1].forEach((i) => {
+    [0, dims[1] - 1].forEach((j) => {
+      [0, dims[2] - 1].forEach((k) => {
+        const p = ijkToWorldAt(i, j, k, origin, direction, spacing);
+        for (let a = 0; a < 3; a += 1) {
+          if (p[a] < min[a]) min[a] = p[a];
+          if (p[a] > max[a]) max[a] = p[a];
+        }
+      });
+    });
+  });
+  if (!Number.isFinite(min[0])) return null;
+  const center = [0, 1, 2].map((a) => (min[a] + max[a]) / 2);
+  const radius = 0.5 * Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  return { min, max, center, radius };
+}
+
+/**
+ * Cornerstone 把离屏 GL 画面 drawImage 到 3D 视口的 2D 画布上。
+ * 画布设置了 width/height 后 2D context 的状态会重置（globalCompositeOperation
+ * 回到 source-over）；全屏/改布局一 resize，后面每帧的 copy 就退化成叠加，
+ * 旋转 3D 时会留下“一串脑”的残影（2026-12-15 用户截图）。
+ * 这里给 context 的 drawImage 打一次补丁，每次拷贝前强制 copy——context 对象
+ * 在 canvas resize 后仍是同一个，补丁不会丢。
+ */
+function ensureVolume3DCanvasCopyMode() {
+  const d3El = document.getElementById('viewport-3d');
+  const canvas = d3El?.querySelector?.('canvas');
+  if (!canvas) return;
+  let ctx = null;
+  try {
+    ctx = canvas.getContext('2d');
+  } catch {
+    return;
+  }
+  if (!ctx) return;
+  if (typeof ctx.drawImage === 'function' && !ctx.__medclawCopyPatched) {
+    const originalDrawImage = ctx.drawImage;
+    ctx.drawImage = function patchedDrawImage(...args) {
+      try {
+        this.globalCompositeOperation = 'copy';
+      } catch {
+        /* ignore */
+      }
+      return originalDrawImage.apply(this, args);
+    };
+    ctx.__medclawCopyPatched = true;
+  }
+  try {
+    if (ctx.globalCompositeOperation !== 'copy') {
+      ctx.globalCompositeOperation = 'copy';
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function applyVolume3DBackground() {
+  const viewport3D = renderingEngine?.getViewport?.(VIEWPORT_IDS.D3);
+  const renderer = viewport3D?.getRenderer?.();
+  if (renderer) {
+    try {
+      // vtk.js Renderer 只有纯色背景：把清屏 alpha 设 0（OpenGL 的 clearColor
+      // 带 alpha），3D 视口画布就能透出下面的 CSS 渐变。
+      renderer.setBackground?.(0, 0, 0, 0);
+    } catch {
+      /* ignore */
+    }
+  }
+  const d3El = document.getElementById('viewport-3d');
+  if (!d3El) return;
+  try {
+    // 通用 Volume3D 视口构造时会给 element 写 inline background:#000，
+    // 会盖住 CSS 渐变；这里清掉让它走 #viewport-3d 的 linear-gradient。
+    d3El.style.background = '';
+  } catch {
+    /* ignore */
+  }
+  ensureVolume3DCanvasCopyMode();
+}
+
+/**
+ * 3D Slicer 风格的标准视角：站在患者正前方略偏上、头朝上，并 fit 整个体。
+ * Cornerstone 世界坐标是 LPS：-Y = 前（Anterior），+Z = 上（Superior）。
+ */
+function applyStandardVolume3DCamera(viewport3D) {
+  if (!viewport3D?.setCamera) return false;
+  const bounds = volumeWorldBounds(currentVolume);
+  if (!bounds) return false;
+  try {
+    const dir = [0, -0.94, 0.34]; // focal → camera（现像相机方向）＝ 前方 + 略微上方
+    const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+    const normal = [dir[0] / len, dir[1] / len, dir[2] / len];
+    const distance = Math.max(bounds.radius * 4, 10);
+    const focal = bounds.center;
+    viewport3D.setCamera({
+      focalPoint: focal,
+      position: [
+        focal[0] + normal[0] * distance,
+        focal[1] + normal[1] * distance,
+        focal[2] + normal[2] * distance,
+      ],
+      viewUp: [0, 0, 1],
+      viewPlaneNormal: normal,
+    });
+    viewport3D.resetCamera?.({ resetPan: true, resetZoom: true, resetToCenter: true });
+    applyVolume3DBackground();
+    return true;
+  } catch (error) {
+    console.warn('3D 标准视角失败:', error);
+    return false;
+  }
+}
+
+function setVolume3DInteractiveQuality() {
+  if (!volume3DQualityState.still) return;
+  const viewport3D = renderingEngine?.getViewport?.(VIEWPORT_IDS.D3);
+  const actor = getPrimaryVolumeActor(viewport3D);
+  if (!actor) return;
+  try {
+    setVolumeRenderingQuality(actor, volume3DInteractiveQuality || gpuProfile.quality);
+    volume3DQualityState.still = false;
+  } catch (error) {
+    console.warn('恢复 3D 交互档质量失败:', error);
+  }
+}
+
+let volumeQualityBoundElements = null;
+let volumePointerDown = false;
+
+function bindVolume3DQualityEvents(viewport3D) {
+  const el = viewport3D?.element;
+  if (!el) return;
+  if (!volumeQualityBoundElements) volumeQualityBoundElements = new WeakSet();
+  if (volumeQualityBoundElements.has(el)) return;
+  volumeQualityBoundElements.add(el);
+  trackListener(el, 'pointerdown', () => { volumePointerDown = true; }, true);
+  const finish = () => {
+    if (!volumePointerDown) return;
+    volumePointerDown = false;
+    if (!volume3DQualityState.still) scheduleVolume3DStillRefine();
+  };
+  trackListener(window, 'pointerup', finish, true);
+  trackListener(window, 'pointercancel', finish, true);
+  trackListener(window, 'blur', finish);
+  trackListener(el, Enums.Events.CAMERA_MODIFIED, () => {
+    ensureVolume3DCanvasCopyMode();
+    // Programmatic fits and resets are not gestures. A slow drag may pause
+    // longer than the settle timer without actually releasing the pointer.
+    if (!volumePointerDown) return;
+    clearTimeout(volume3DStillTimer);
+    setVolume3DInteractiveQuality();
+  });
+}
+
+function scheduleVolume3DStillRefine(delay = 180) {
+  if (volume3DStillTimer) clearTimeout(volume3DStillTimer);
+  volume3DStillTimer = setTimeout(() => {
+    volume3DStillTimer = 0;
+    if (!volumePointerDown && !volume3DQualityState.still) refineVolume3DStill();
+  }, delay);
+}
+
+function refineVolume3DStill() {
+  if (!volume3DEnabled || !hasData || !renderingEngine) return;
+  if (currentViewerLayout !== 'four' && currentViewerLayout !== '3d') return;
+  const container = document.getElementById('container-3d');
+  if (container && container.offsetParent === null) return;
+  const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
+  const actor = getPrimaryVolumeActor(viewport3D);
+  if (!actor) return;
+  try {
+    setVolumeRenderingQuality(actor, stillVolumeQuality(), { still: true });
+    const rendered = safeRenderViewports([VIEWPORT_IDS.D3], { onWebGlError: 'ignore' });
+    volume3DQualityState.still = rendered === true;
+  } catch (error) {
+    console.warn('3D 静止帧高质量渲染失败:', error);
+    volume3DQualityState.still = false;
+  }
 }
 
 /// 3D 外观下拉框。四视图里的 3D 视口是点击后才挂载的，所以先把选择记到
@@ -5947,6 +6543,7 @@ function syncVolumePresetSelect() {
 function setVolumeRenderingPresetFromUi(name) {
   const presetConfig = VOLUME_RENDERING_PRESETS[name];
   if (!presetConfig) return;
+  volumePresetUserChosen = true;
   activeVolumeRenderingPreset = name;
   syncVolumePresetSelect();
   const viewport3D = renderingEngine?.getViewport?.(VIEWPORT_IDS.D3);
@@ -5957,54 +6554,78 @@ function setVolumeRenderingPresetFromUi(name) {
   applyVolumeRenderingPreset(name, true);
 }
 
+function setVolumeBlendModeFromUi(mode) {
+  if (!hasBlendMode(mode)) return;
+  activeBlendMode = mode;
+  if (volumeBlendModeSelect) volumeBlendModeSelect.value = mode;
+  if (!hasData || !renderingEngine || !volume3DEnabled) return;
+  const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
+  if (!viewport3D) return;
+  if (!applyVolumeBlendModeToViewport(viewport3D, mode)) return;
+  safeRenderViewports([VIEWPORT_IDS.D3], { onWebGlError: 'ignore' });
+  if (mode === 'mip') setStatus('3D 混合模式：最大密度投影 (MIP)');
+  else if (mode === 'minip') setStatus('3D 混合模式：最小密度投影 (MinIP)');
+  else setStatus('3D 混合模式：合成');
+}
+
 async function applyVolumeRenderingPreset(
   presetName,
   announce = true,
-  quality = gpuProfile.quality,
+  quality = volume3DInteractiveQuality || gpuProfile.quality,
   options = {}
 ) {
   const presetConfig = VOLUME_RENDERING_PRESETS[presetName];
-  if (!hasData || !renderingEngine || !presetConfig || !volume3DEnabled) return;
+  const presetDef = VOLUME_PRESET_MAP[presetName];
+  const isAuto = presetName === AUTO_VOLUME_PRESET;
+  if (!hasData || !renderingEngine || !presetConfig || (!presetDef && !isAuto) || !volume3DEnabled) return;
 
   const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
-  if (!viewport3D?.setPreset) return;
+  if (!viewport3D) return;
   const softRender = !!options.softRender;
   const skipRender = !!options.skipRender;
 
   try {
     activeVolumeRenderingPreset = presetName;
     syncVolumePresetSelect();
-    const volumeIdForPreset = options.volumeId || currentVolumeId;
-    const useNpyTf = isLocalNpyVolume();
-    if (!useNpyTf)
-      viewport3D.setPreset(presetName, volumeIdForPreset);
+    const actor = getPrimaryVolumeActor(viewport3D);
     resetMaskVolumeDim();
     activeVolumeOpacityShift = 0;
-    const actor = getPrimaryVolumeActor(viewport3D);
     if (actor && currentVolumeLooksLikeLabelmap()) {
       // 原图本身即分割标签图时，3D 同样走面绘制，不再画体渲染转移函数。
       if (volumeShiftInput) volumeShiftInput.value = '0';
       if (volumeShiftValue) volumeShiftValue.value = '0';
-    } else if (actor && useNpyTf) {
+    } else if (actor && isLocalNpyVolume()) {
       applyAbdomenOverlayVolumeTf(actor);
       if (volumeShiftInput) volumeShiftInput.value = '0';
       if (volumeShiftValue) volumeShiftValue.value = '0';
-    } else {
-      setVolumeOpacityShift(presetConfig.defaultOpacityShift, false, { skipRender: true });
+    } else if (actor) {
+      if (isAuto) {
+        // 3D Slicer「不选预设」时的默认外观：灰度 + 跟随 2D 窗宽窗位的线性不透明度
+        applyDefaultVolumeTransferFunction(actor);
+      } else {
+        // 直接写 Slicer presets.xml 的 color/opacity/gradient/shading 全套，
+        // 不做偏移（Slicer 预设在 Shift=0 才是设计效果）。
+        applyVolumePresetToActor(actor, presetDef);
+      }
+      if (volumeShiftInput) volumeShiftInput.value = '0';
+      if (volumeShiftValue) volumeShiftValue.value = '0';
     }
-    setVolumeRenderingQuality(actor, quality);
-
-    activeBlendMode = 'composite';
-    viewport3D.setBlendMode(BLEND_MODES.composite);
+    const useStill = !skipRender && !softRender && !volumePointerDown;
+    if (actor) {
+      setVolumeRenderingQuality(actor, useStill ? stillVolumeQuality() : quality);
+      applyVolumeBlendModeToViewport(viewport3D, activeBlendMode);
+    }
+    volume3DQualityState.still = useStill;
     if (!skipRender) {
       safeRenderViewports([VIEWPORT_IDS.D3], {
         onWebGlError: softRender ? 'throw' : 'disable3d',
       });
+      if (!softRender && !useStill) scheduleVolume3DStillRefine();
     }
     syncMaskSurfaces();
 
     if (announce) {
-      setStatus(`3D 外观: ${presetConfig.label}，密度偏移 ${activeVolumeOpacityShift} HU`);
+      setStatus(`3D 外观：${presetConfig.label}（${presetName}）`);
     }
   } catch (error) {
     console.warn('应用 3D 预设失败:', error);
@@ -6017,18 +6638,20 @@ async function applyVolumeRenderingPreset(
   }
 }
 
-function setBlendMode() {
+function setBlendMode(mode) {
   if (!hasData || !renderingEngine || !volume3DEnabled) return;
-  activeBlendMode = 'composite';
+  if (hasBlendMode(mode)) activeBlendMode = mode;
+  if (volumeBlendModeSelect && hasBlendMode(activeBlendMode))
+    volumeBlendModeSelect.value = activeBlendMode;
   const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
   if (!viewport3D) return;
   try {
-    viewport3D.setBlendMode(BLEND_MODES.composite);
+    applyVolumeBlendModeToViewport(viewport3D, activeBlendMode);
     safeRenderViewports([VIEWPORT_IDS.D3]);
   } catch (error) {
-    console.warn('应用默认体渲染失败:', error);
+    console.warn('应用 3D 混合模式失败:', error);
     if (isWebGlRenderError(error)) {
-      disableVolume3D(error.message || '应用默认体渲染时 WebGL 异常');
+      disableVolume3D(error.message || '应用 3D 混合模式时 WebGL 异常');
     }
   }
 }
@@ -6087,7 +6710,8 @@ function resetViews() {
   if (volume3DEnabled) {
     const viewport3D = renderingEngine.getViewport(VIEWPORT_IDS.D3);
     try {
-      viewport3D?.resetCamera();
+      // 复位视图连 3D 也回到标准患者视角（正前略偏上、头朝上）并 fit
+      if (!applyStandardVolume3DCamera(viewport3D)) viewport3D?.resetCamera?.();
     } catch (error) {
       console.warn('3D 相机重置失败:', error);
     }
@@ -6111,6 +6735,7 @@ function toggleCrosshairs() {
 // 窗口 resize 处理
 // ============================================================
 function handleResize() {
+  ensureVolume3DCanvasCopyMode();
   fitEnabledViewports();
 }
 
@@ -6142,7 +6767,7 @@ function resumeInteractionNow(reason = '') {
     console.warn('唤醒后重绑工具失败:', error);
   }
   try {
-    renderingEngine.resize(true, false);
+    resizeEngineIfNeeded();
   } catch (error) {
     console.warn('唤醒后 resize 失败:', error);
     if (isWebGlRenderError(error)) {
@@ -6312,8 +6937,11 @@ async function loadFromHostEntries(entries) {
     const { images: volumeImages, masks: volumeMasks } = splitNiftiFiles(files);
     const volumeFile = volumeImages[0] || volumeMasks[0];
     if (!volumeFile) throw new Error('没有可显示的原图或分割文件');
-    compareEntries = volumeImages.filter((file) => file !== volumeFile);
-    await loadVolumeFile(volumeFile);
+    const loading = loadVolumeFile(volumeFile);
+    const token = dataLoadToken;
+    await loading;
+    if (!isLoadTokenCurrent(token)) return;
+    startLayers(volumeFile.name,volumeImages.slice(1));
     const extraMasks = volumeMasks.filter((file) => file !== volumeFile);
     const maskFiles = extraMasks.length ? extraMasks : (isNiftiMaskFile(volumeFile) ? [volumeFile] : []);
     if (maskFiles.length) {
@@ -6331,11 +6959,6 @@ async function loadFromHostEntries(entries) {
         );
       scheduleMaskOverlay();
     }
-    if (compareEntries.length) {
-      // 配准后的序列常常与底图同名不同后缀；先试第一份，尺寸不一致会自动放弃
-      void enableCompare(compareEntries[0], { silent: true });
-    }
-    renderComparePanel();
     return;
   }
   const cacheManager = cornerstoneDICOMImageLoader.wadouri.dataSetCacheManager;
@@ -6417,8 +7040,11 @@ async function handleFileSelect(event) {
       if (!volumeFile) {
         throw new Error('没有可显示的原图或分割文件');
       }
-      compareEntries = volumeImages.filter((file) => file !== volumeFile);
-      await loadVolumeFile(volumeFile);
+      const loading = loadVolumeFile(volumeFile);
+      const token = dataLoadToken;
+      await loading;
+      if (!isLoadTokenCurrent(token)) return;
+      startLayers(volumeFile.name,volumeImages.slice(1));
       const maskFiles = volumeMasks.filter((file) => file !== volumeFile);
       const extraMasks = maskFiles.length ? maskFiles : (isNiftiMaskFile(volumeFile) ? [volumeFile] : []);
       if (extraMasks.length) {
@@ -6429,8 +7055,6 @@ async function handleFileSelect(event) {
         else
           setStatus('已加载原图，但未找到非零器官 ID', 'error');
       }
-      if (compareEntries.length) void enableCompare(compareEntries[0], { silent: true });
-      renderComparePanel();
       return;
     }
 
@@ -6457,6 +7081,35 @@ async function handleFileSelect(event) {
 // ============================================================
 // 事件绑定
 // ============================================================
+// ============================================================
+// 侧栏抽屉（右侧影像元数据 / 窄宿主左侧图像栏）
+// ------------------------------------------------------------
+// 右侧 DICOM Tags / NIfTI 元数据默认收起，用顶栏「元数据」按钮或全屏工具栏
+// 里的 #btnMetadata 打开为浮层抽屉，不再常驻占掉视口宽度。
+// ============================================================
+function setDrawer(side) {
+  const current = document.body.dataset.drawer || '';
+  const next = side && side !== current ? side : '';
+  if (next) document.body.dataset.drawer = next;
+  else delete document.body.dataset.drawer;
+  for (const key of ['left', 'right']) {
+    document.getElementById('toggle-' + key)?.setAttribute('aria-expanded', String(next === key));
+  }
+  const metaButton = document.getElementById('btnMetadata');
+  if (metaButton) {
+    metaButton.setAttribute('aria-expanded', String(next === 'right'));
+    metaButton.classList.toggle('active', next === 'right');
+  }
+  if (next === 'right') {
+    renderTagList(document.getElementById('tagFilter')?.value || '');
+  }
+  scheduleSourcePreview();
+}
+
+function toggleDrawer(side) {
+  setDrawer(document.body.dataset.drawer === side ? '' : side);
+}
+
 function bindEvents() {
   if (!fileInput) {
     throw new Error('未找到 #fileInput，无法绑定导入事件（请确认页面已包含导入控件）');
@@ -6482,12 +7135,43 @@ function bindEvents() {
     });
   });
 
-  trackListener(volumeShiftInput, 'input', (e) => setVolumeOpacityShift(e.target.value, false));
-  trackListener(volumeShiftInput, 'change', (e) => setVolumeOpacityShift(e.target.value));
+  // Range controls can emit several inputs before one frame. Apply only the
+  // latest shift, and flush on change so keyboard and pointer release agree.
+  let shiftFrame = 0;
+  trackListener(volumeShiftInput, 'input', () => {
+    if (shiftFrame) return;
+    shiftFrame = requestAnimationFrame(() => {
+      shiftFrame = 0;
+      setVolumeOpacityShift(volumeShiftInput.value, false);
+    });
+  });
+  trackListener(volumeShiftInput, 'change', () => {
+    cancelAnimationFrame(shiftFrame);
+    shiftFrame = 0;
+    setVolumeOpacityShift(volumeShiftInput.value);
+  });
+  domCleanups.push(() => cancelAnimationFrame(shiftFrame));
+  populateVolumePresetControls();
   if (volumePresetSelect) {
     trackListener(volumePresetSelect, 'change', () =>
       setVolumeRenderingPresetFromUi(volumePresetSelect.value));
   }
+  if (volumeBlendModeSelect) {
+    trackListener(volumeBlendModeSelect, 'change', () =>
+      setVolumeBlendModeFromUi(volumeBlendModeSelect.value));
+  }
+  if (volumePresetGridButton) {
+    trackListener(volumePresetGridButton, 'click', (event) => {
+      event.stopPropagation();
+      toggleVolumePresetPanel();
+    });
+  }
+  // 点面板外区域收起缩略图面板（点按钮/面板内部不关）
+  trackListener(document, 'pointerdown', (event) => {
+    if (!volumePresetPanelOpen || !event.target?.closest) return;
+    if (event.target.closest('#volumePresetPanel, #volumePresetGridBtn')) return;
+    setVolumePresetPanelOpen(false);
+  });
 
   trackListener(btnReset, 'click', resetViews);
 
@@ -6495,7 +7179,22 @@ function bindEvents() {
     trackListener(btnFullscreen, 'click', toggleViewerFullscreen);
   }
   trackListener(document, 'keydown', (event) => {
-    if (event.key !== 'Escape' || !isViewerFullscreen()) return;
+    if (event.key !== 'Escape') return;
+    if (document.body.dataset.drawer) {
+      event.preventDefault();
+      setDrawer('');
+      return;
+    }
+    if (displayLayers.close()) {
+      event.preventDefault();
+      return;
+    }
+    if (volumePresetPanelOpen) {
+      event.preventDefault();
+      setVolumePresetPanelOpen(false);
+      return;
+    }
+    if (!isViewerFullscreen()) return;
     event.preventDefault();
     setViewerFullscreen(false);
   });
@@ -6615,8 +7314,44 @@ function bindEvents() {
 
   trackListener(document.getElementById('viewport-3d'), Enums.Events.IMAGE_RENDERED, onMaskSurfaceRendered);
   window.__medclawRequestLayout = setViewerLayout;
+  window.__medclawVolume3DState = () => {
+    const viewport3D = renderingEngine?.getViewport?.(VIEWPORT_IDS.D3);
+    const actor = getPrimaryVolumeActor(viewport3D);
+    const mapper = actor?.getMapper?.();
+    const property = actor?.getProperty?.();
+    const camera = viewport3D?.getCamera?.() || viewport3D?.getVtkActiveCamera?.()?.get?.();
+    const colorFun = property?.getRGBTransferFunction?.(0);
+    const opacityFun = property?.getScalarOpacity?.(0);
+    return {
+      enabled: volume3DEnabled,
+      viewport: !!viewport3D,
+      preset: activeVolumeRenderingPreset,
+      blendMode: activeBlendMode,
+      still: volume3DQualityState.still,
+      interactiveQuality: volume3DInteractiveQuality,
+      sampleDistance: mapper?.getSampleDistance?.(),
+      maxSamplesPerRay: mapper?.getMaximumSamplesPerRay?.(),
+      colorRange: colorFun?.getRange?.(),
+      opacityRange: opacityFun?.getRange?.(),
+      colorPoints: colorFun?.getSize?.(),
+      opacityPoints: opacityFun?.getSize?.(),
+      shade: property?.getShade?.(),
+      camera: camera
+        ? {
+          position: camera.position,
+          focalPoint: camera.focalPoint,
+          viewUp: camera.viewUp,
+          viewPlaneNormal: camera.viewPlaneNormal,
+        }
+        : null,
+    };
+  };
   window.__medclawRenderingDiagnostics = () => ({
-    version: 'gpu-init-20260917',
+    version: 'viewer-20261215',
+    tier: gpuProfile.tier,
+    maxTextureSize: gpuProfile.maxTextureSize,
+    max3DTextureSize: gpuProfile.max3DTextureSize,
+    dpr: window.devicePixelRatio,
     userAgent: navigator.userAgent,
     useGpuRendering,
     renderer: gpuProfile?.renderer,
@@ -6626,7 +7361,7 @@ function bindEvents() {
       cpu: viewport.useCPURendering,
       camera: viewport.getCamera?.(),
       canvas: [viewport.canvas?.width, viewport.canvas?.height],
-      actors: (viewport.getActors?.() || []).map(({ uid, actor }) => ({
+      actors: Array.from(viewport.getActors?.() || []).map(({ uid, actor }) => ({
         uid,
         visible: actor?.getVisibility?.(),
         dimensions: actor?.getMapper?.()?.getInputData?.()?.getDimensions?.(),
@@ -6653,13 +7388,19 @@ function bindEvents() {
     setVolumeRenderingPresetFromUi(String(name || ''));
     return activeVolumeRenderingPreset;
   };
-  window.__medclawFitViewport = fitEnabledViewports;
-  window.__medclawResumeInteraction = () => resumeInteraction('host');
-  window.__medclawSetCompare = (spec = {}) => {
-    if (spec.visible !== undefined) setCompareVisible(!!spec.visible);
-    if (spec.opacity !== undefined) setCompareOpacity(Number(spec.opacity));
-    return { ok: true, visible: compareVisible, opacity: compareOpacity, name: compareSourceName };
+  window.__medclawSetVolumeBlendMode = (mode) => {
+    setVolumeBlendModeFromUi(String(mode || ''));
+    return activeBlendMode;
   };
+  window.__medclawVolumePresetNames = () =>
+    [AUTO_VOLUME_PRESET].concat(VOLUME_PRESETS.map((preset) => preset.name));
+  window.__medclawVolumePresetPanelOpen = (open) => {
+    setVolumePresetPanelOpen(!!open);
+    return volumePresetPanelOpen;
+  };
+  window.__medclawFitViewport = scheduleFitViewport;
+  window.__medclawResumeInteraction = () => resumeInteraction('host');
+  window.__medclawSetCompare = (spec = {}) => displayLayers.setCompare(spec);
   window.__medclawFuseSeries = (path) => {
     void fuseSeriesByPath(path);
     return { ok: true };
@@ -6667,7 +7408,7 @@ function bindEvents() {
   // 序列条用：只有当前会话 manifest 里真有这份体数据时才显示「叠加」
   window.__medclawCanFuseSeries = (path) => !!findCompareEntry(path);
   window.__medclawClearCompare = () => {
-    void clearCompare();
+    displayLayers.clear();
     return { ok: true };
   };
   window.__medclawSetOverlay = (spec) => {
@@ -6682,6 +7423,32 @@ function bindEvents() {
     }
     jumpToMask(id);
   };
+
+  // 侧栏抽屉：右侧元数据用顶栏「元数据」/全屏工具栏 #btnMetadata 打开或关闭；
+  // 左侧图像栏只在窄宿主里用 #toggle-left 打开。
+  for (const side of ['left', 'right']) {
+    trackListener(document.getElementById('toggle-' + side), 'click', () => toggleDrawer(side));
+  }
+  trackListener(document.getElementById('btnMetadata'), 'click', () => toggleDrawer('right'));
+  trackListener(document.getElementById('close-tag-panel'), 'click', () => setDrawer(''));
+  // 点抽屉以外区域收起（只关面板，不拦截视口工具事件）
+  trackListener(document, 'pointerdown', (event) => {
+    if (document.body.dataset.drawer !== 'right') return;
+    const target = event.target;
+    if (!target?.closest) return;
+    if (target.closest('.main > .right, #toggle-right, #btnMetadata')) return;
+    setDrawer('');
+  });
+  // Moving a window between monitors can change DPR without resizing its CSS box.
+  let pixelQuery;
+  function followDpr() {
+    pixelQuery?.removeEventListener('change', followDpr);
+    pixelQuery = window.matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)');
+    pixelQuery.addEventListener('change', followDpr);
+    scheduleFitViewport();
+  }
+  followDpr();
+  domCleanups.push(() => pixelQuery.removeEventListener('change', followDpr));
 
   const axialFitEl = document.getElementById('container-axial')
     || document.getElementById('viewport-axial');
@@ -6896,7 +7663,10 @@ async function main() {
   // 独立页面：把 DOM 控件绑到 document（SDK mount 路径会传入容器 root）
   rootEl = document.body;
   installSeriesStrip();
-  ensureComparePanel();
+  displayLayers = createDisplayLayers({
+    getViewports: sliceViewports, load: loadOverlayData, applyReference: applyReferenceStyle,
+    refresh: scheduleHudRefresh, status: setStatus, presets: PRESETS,
+  });
   installRedirectBridge();
   bindDom(rootEl);
   setStatus('正在初始化 Cornerstone3D...');

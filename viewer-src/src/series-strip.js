@@ -70,7 +70,7 @@ function buildItem(entry, activePath) {
   if (path !== activePath && canFuse) {
     const cmp = document.createElement('span');
     cmp.className = 'strip-cmp';
-    cmp.title = '叠加到当前影像（对比层）';
+    cmp.title = '切换此序列的 2D 叠加';
     cmp.textContent = '叠加';
     cmp.setAttribute('role', 'button');
     cmp.addEventListener('click', (event) => {
@@ -169,6 +169,9 @@ function ensureScrollbar(strip, track) {
   return bar;
 }
 
+let refresh = null;
+export function refreshSeriesStrip() { refresh?.(); }
+
 export function installSeriesStrip() {
   // 缩略图条是横向滚动：鼠标只有竖向滚轮时，把滚轮转成横向滚动，
   // 否则序列一多只能拖滚动条。
@@ -190,6 +193,7 @@ export function installSeriesStrip() {
     const track = document.getElementById(TRACK_ID);
     if (!strip || !track) return { ok: false };
 
+    refresh = () => window.__medclawSetSeriesStrip(items,activePath);
     const list = Array.isArray(items) ? items : [];
     if (list.length === 0) {
       strip.hidden = true;
