@@ -610,29 +610,111 @@ int main(int argc, char *argv[])
                          chatModel.addToolResult(name, content, id, isError);
                      });
 
-    // ask_user：提问卡与回答结果
+    // ── 原生 agent.question.* 提问协议 ──
+    auto applyAgentQuestionResults = [&chatModel](const QVariantList &results) {
+        for (const QVariant &value : results) {
+            const QVariantMap row = value.toMap();
+            const QString questionId = row.value(QStringLiteral("questionId")).toString();
+            if (questionId.isEmpty())
+                continue;
+            chatModel.resolveQuestion(questionId,
+                                      row.value(QStringLiteral("status")).toString(),
+                                      row.value(QStringLiteral("answer")).toString());
+        }
+    };
+    auto addAgentQuestionCards = [&chatModel](const QString &requestId,
+                                              const QString &sessionKey,
+                                              const QVariantList &questions,
+                                              qint64 expiresAtMs) {
+        for (const QVariant &value : questions) {
+            const QVariantMap card = value.toMap();
+            const QString questionId = card.value(QStringLiteral("cardId")).toString();
+            if (questionId.isEmpty() || chatModel.hasQuestionId(questionId))
+                continue;
+            chatModel.addQuestionWithMeta(
+                questionId,
+                card.value(QStringLiteral("question")).toString(),
+                card.value(QStringLiteral("options")).toList(),
+                card.value(QStringLiteral("multiSelect")).toBool(),
+                card.contains(QStringLiteral("allowText"))
+                    ? card.value(QStringLiteral("allowText")).toBool() : true,
+                card.value(QStringLiteral("header")).toString(),
+                requestId,
+                card.value(QStringLiteral("index")).toInt(),
+                sessionKey,
+                expiresAtMs);
+        }
+    };
+    auto restorePendingAgentQuestions = [&wsClient, &addAgentQuestionCards]() {
+        const QVariantList cards = wsClient.pendingAgentQuestions();
+        for (const QVariant &value : cards) {
+            const QVariantMap card = value.toMap();
+            const QString requestId = card.value(QStringLiteral("requestId")).toString();
+            const QString sessionKey = card.value(QStringLiteral("sessionKey")).toString();
+            const qint64 expiresAtMs = card.value(QStringLiteral("expiresAtMs")).toLongLong();
+            addAgentQuestionCards(requestId, sessionKey, QVariantList{value}, expiresAtMs);
+        }
+    };
     QObject::connect(&wsClient,
-                     &GatewayClient::questionAsked,
-                     [&chatModel](const QString &id,
-                                  const QString &question,
-                                  const QVariantList &options,
-                                  bool multi,
-                                  bool allowText,
-                                  const QString &header) {
-                         if (!chatModel.hasQuestionId(id))
-                             chatModel.addQuestion(id, question, options, multi, allowText, header);
+                     &GatewayClient::agentQuestionRequested,
+                     [&addAgentQuestionCards](const QString &requestId,
+                                              const QString &sessionKey,
+                                              const QVariantList &questions,
+                                              qint64 createdAtMs,
+                                              qint64 expiresAtMs) {
+                         Q_UNUSED(createdAtMs);
+                         addAgentQuestionCards(requestId, sessionKey, questions, expiresAtMs);
                      });
     QObject::connect(&wsClient,
-                     &GatewayClient::questionResolved,
-                     [&chatModel](const QString &id, const QString &status, const QString &answer) {
-                         chatModel.resolveQuestion(id, status, answer);
+                     &GatewayClient::agentQuestionResolved,
+                     [&applyAgentQuestionResults](const QString &requestId,
+                                                  const QVariantList &results,
+                                                  const QString &resolvedBy,
+                                                  qint64 ts) {
+                         Q_UNUSED(requestId);
+                         Q_UNUSED(resolvedBy);
+                         Q_UNUSED(ts);
+                         applyAgentQuestionResults(results);
+                     });
+    QObject::connect(&wsClient,
+                     &GatewayClient::agentQuestionResolveFailed,
+                     [&applyAgentQuestionResults](const QString &requestId,
+                                                  const QVariantList &results,
+                                                  const QString &error) {
+                         Q_UNUSED(requestId);
+                         Q_UNUSED(error);
+                         applyAgentQuestionResults(results);
+                     });
+    QObject::connect(&wsClient,
+                     &GatewayClient::agentQuestionTimeoutLogReceived,
+                     [&chatModel](const QString &sessionKey, const QVariantList &entries) {
+                         for (const QVariant &value : entries) {
+                             const QVariantMap entry = value.toMap();
+                             const QString questionId =
+                                 entry.value(QStringLiteral("questionId")).toString();
+                             if (questionId.isEmpty() || chatModel.hasQuestionId(questionId))
+                                 continue;
+                             chatModel.addQuestionWithMeta(
+                                 questionId,
+                                 entry.value(QStringLiteral("question")).toString(),
+                                 entry.value(QStringLiteral("options")).toList(),
+                                 false,
+                                 true,
+                                 entry.value(QStringLiteral("header")).toString(),
+                                 QString(),
+                                 0,
+                                 sessionKey,
+                                 0,
+                                 entry.value(QStringLiteral("status")).toString(),
+                                 entry.value(QStringLiteral("answer")).toString());
+                         }
                      });
 
     // Periodic and tool-result history refreshes are merged without resetting
     // any live stream or the user's current transcript view.
     QObject::connect(&wsClient,
                      &GatewayClient::conversationHistoryRefreshed,
-                     [&chatModel, &wsClient](const QVariantList &messages) {
+                     [&chatModel, &wsClient, &restorePendingAgentQuestions](const QVariantList &messages) {
                          QString sessionKey = wsClient.currentViewSessionKey().trimmed();
                          if (sessionKey.isEmpty())
                              sessionKey = wsClient.currentTaskSessionKey().trimmed();
@@ -642,6 +724,7 @@ int main(int argc, char *argv[])
                          // 这类 run 已经不存在，本地「运行中」状态必须一起收尾。
                          if (chatModel.hasGatewayInterruptedToolResult())
                              wsClient.clearInterruptedRunState(sessionKey);
+                         restorePendingAgentQuestions();
                      });
 
     // 新会话创建成功：聊天区保留本地已追加的首条用户消息。
@@ -650,7 +733,7 @@ int main(int argc, char *argv[])
     // 历史消息加载完成：清空当前显示并填充历史记录
     QObject::connect(&wsClient,
                      &GatewayClient::historyLoaded,
-                     [&chatModel, &wsClient](const QVariantList &messages) {
+                     [&chatModel, &wsClient, &restorePendingAgentQuestions](const QVariantList &messages) {
                          QString sessionKey = wsClient.currentViewSessionKey().trimmed();
                          if (sessionKey.isEmpty())
                              sessionKey = wsClient.currentTaskSessionKey().trimmed();
@@ -669,6 +752,8 @@ int main(int argc, char *argv[])
                                  break;
                              }
                          }
+                         // 历史加载会清空模型；把仍在待答的提问卡补回来。
+                         restorePendingAgentQuestions();
                      });
 
     // ── 本地会话历史读取器 ──

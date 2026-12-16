@@ -21,10 +21,12 @@ Item {
     /// 待答问题列表：每项 { questionId, questionText, questionOptions, questionMulti, questionAllowText }
     property var questions: []
     property int currentIndex: 0
-    /// 每个问题各自的草稿 { id: { selected: [], text: "" } }
+    /// 每个问题各自的草稿 { id: { selected: [选项下标], text: "" } }
     property var drafts: ({})
 
-    signal answered(string id, string answer)
+    /// answer 为展示文本；payload 为原生协议的结构化答案
+    /// （{ kind:"option", optionIndexes:[...] } 或 { kind:"custom", text:"..." }）
+    signal answered(string id, string answer, var payload)
     signal skipped(string id)
 
     readonly property var activeQuestion: (questions.length > 0 && currentIndex >= 0
@@ -66,9 +68,9 @@ Item {
         return String(option.label || "")
     }
 
-    function isSelected(label) {
+    function isSelected(optionIndex) {
         var sel = activeDraft.selected || []
-        return sel.indexOf(label) >= 0
+        return sel.indexOf(optionIndex) >= 0
     }
 
     function cloneDrafts(dropId) {
@@ -87,19 +89,19 @@ Item {
         drafts = copy
     }
 
-    function toggleOption(label) {
+    function toggleOption(optionIndex) {
         if (!activeId)
             return
         var d = activeDraft
         var sel = (d.selected ? d.selected.slice(0) : [])
         if (activeMulti) {
-            var at = sel.indexOf(label)
+            var at = sel.indexOf(optionIndex)
             if (at >= 0)
                 sel.splice(at, 1)
             else
-                sel.push(label)
+                sel.push(optionIndex)
         } else {
-            sel = [label]
+            sel = [optionIndex]
         }
         setDraft({ selected: sel, text: d.text || "" })
     }
@@ -111,19 +113,40 @@ Item {
         setDraft({ selected: d.selected ? d.selected.slice(0) : [], text: String(value || "") })
     }
 
+    function selectedLabels() {
+        var sel = activeDraft.selected || []
+        var labels = []
+        for (var i = 0; i < sel.length; ++i) {
+            var opt = activeOptions[sel[i]]
+            if (opt !== undefined && opt !== null)
+                labels.push(optionLabel(opt))
+        }
+        return labels
+    }
+
     function submit() {
         if (!activeId || !canSend)
             return
         var d = activeDraft
-        var parts = d.selected ? d.selected.slice(0) : []
         var typed = String(d.text || "").trim()
-        if (typed)
-            parts.push(typed)
-        if (parts.length === 0)
-            return
+        var payload
+        var display
+        if (typed.length > 0) {
+            // 原生协议里一道题只能回 option 或 custom 二选一；有自由输入时优先按 custom 提交。
+            payload = { kind: "custom", text: typed }
+            display = typed
+        } else {
+            var indexes = (d.selected ? d.selected.slice(0) : [])
+            if (!activeMulti && indexes.length > 1)
+                indexes = [indexes[0]]
+            if (indexes.length === 0)
+                return
+            payload = { kind: "option", optionIndexes: indexes }
+            display = selectedLabels().join("、")
+        }
         var id = activeId
         drafts = cloneDrafts(id)
-        answered(id, parts.join("、"))
+        answered(id, display, payload)
     }
 
     function skip() {
@@ -357,7 +380,7 @@ Item {
                 required property var modelData
 
                 readonly property string label: root.optionLabel(modelData)
-                readonly property bool selected: root.isSelected(label)
+                readonly property bool selected: root.isSelected(optionRow.index)
 
                 width: optionList.width
                 height: 36
@@ -444,7 +467,7 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.toggleOption(optionRow.label)
+                    onClicked: root.toggleOption(optionRow.index)
                 }
             }
         }

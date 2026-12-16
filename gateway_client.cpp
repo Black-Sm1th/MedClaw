@@ -963,90 +963,154 @@ QJsonObject historyToolArguments(const QJsonObject &object)
     return QJsonObject();
 }
 
-bool parseAskUserCard(const QString &argsJson,
-                      QString *question,
-                      QVariantList *options,
-                      bool *multi,
-                      bool *allowText,
-                      QString *header)
+// ── 原生 agent.question.* 协议辅助 ──
+
+qint64 agentQuestionJsonInt64(const QJsonValue &value, qint64 fallback = 0)
 {
-    QJsonObject object = parseToolArguments(argsJson);
-    if (object.isEmpty())
-        return false;
-
-    const QJsonArray grouped = object.value(QStringLiteral("questions")).toArray();
-    if (!grouped.isEmpty())
-        object = grouped.at(0).toObject();
-
-    const QString text = object.value(QStringLiteral("question")).toString().trimmed();
-    if (text.isEmpty())
-        return false;
-    if (question)
-        *question = text;
-    if (header)
-        *header = object.value(QStringLiteral("header")).toString().trimmed();
-    if (multi)
-        *multi = object.value(QStringLiteral("multi")).toBool(false);
-    if (allowText)
-        *allowText = object.value(QStringLiteral("allow_text")).toBool(true);
-
-    if (options) {
-        options->clear();
-        for (const QJsonValue &value : object.value(QStringLiteral("options")).toArray()) {
-            QVariantMap option;
-            if (value.isString()) {
-                const QString label = value.toString().trimmed();
-                if (label.isEmpty())
-                    continue;
-                option.insert(QStringLiteral("label"), label);
-            } else if (value.isObject()) {
-                const QJsonObject entry = value.toObject();
-                const QString label =
-                    entry.value(QStringLiteral("label")).toString().trimmed();
-                if (label.isEmpty())
-                    continue;
-                option.insert(QStringLiteral("label"), label);
-                const QString description =
-                    entry.value(QStringLiteral("description")).toString().trimmed();
-                if (!description.isEmpty())
-                    option.insert(QStringLiteral("description"), description);
-                if (entry.value(QStringLiteral("recommended")).toBool(false))
-                    option.insert(QStringLiteral("recommended"), true);
-            } else {
-                continue;
-            }
-            options->append(option);
-        }
+    if (value.isDouble())
+        return static_cast<qint64>(value.toDouble());
+    if (value.isString()) {
+        bool ok = false;
+        const qint64 parsed = value.toString().toLongLong(&ok);
+        if (ok)
+            return parsed;
     }
-    return true;
+    return fallback;
 }
 
-QString formatAskAnswer(const QJsonValue &value)
+QString agentQuestionOptionLabelAt(const QJsonObject &question, int index)
 {
+    const QJsonArray options = question.value(QStringLiteral("options")).toArray();
+    if (index < 0 || index >= options.size())
+        return QString();
+    const QJsonValue value = options.at(index);
     if (value.isString())
         return value.toString();
-    if (value.isArray()) {
-        QStringList parts;
-        for (const QJsonValue &entry : value.toArray()) {
-            const QString text = formatAskAnswer(entry);
-            if (!text.isEmpty())
-                parts.append(text);
-        }
-        return parts.join(QStringLiteral("、"));
+    if (value.isObject())
+        return value.toObject().value(QStringLiteral("label")).toString();
+    return QString();
+}
+
+QString agentQuestionOptionLabels(const QJsonObject &question, const QJsonArray &indexes)
+{
+    QStringList labels;
+    for (const QJsonValue &value : indexes) {
+        const int index = value.toInt(-1);
+        const QString label = agentQuestionOptionLabelAt(question, index);
+        if (!label.isEmpty())
+            labels.append(label);
+        else if (index >= 0)
+            labels.append(QStringLiteral("#%1").arg(index));
     }
-    if (value.isObject()) {
-        QStringList parts;
-        const QJsonObject object = value.toObject();
-        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-            const QString text = formatAskAnswer(it.value());
-            if (!text.isEmpty())
-                parts.append(QStringLiteral("%1: %2").arg(it.key(), text));
+    return labels.join(QStringLiteral("、"));
+}
+
+QVariantList agentQuestionOptionsFromJson(const QJsonArray &rawOptions)
+{
+    QVariantList options;
+    options.reserve(rawOptions.size());
+    for (const QJsonValue &value : rawOptions) {
+        QVariantMap option;
+        if (value.isString()) {
+            option.insert(QStringLiteral("label"), value.toString());
+        } else if (value.isObject()) {
+            const QJsonObject entry = value.toObject();
+            option.insert(QStringLiteral("label"),
+                          entry.value(QStringLiteral("label")).toString());
+            const QString description =
+                entry.value(QStringLiteral("description")).toString();
+            if (!description.isEmpty())
+                option.insert(QStringLiteral("description"), description);
+            if (entry.value(QStringLiteral("recommended")).toBool(false))
+                option.insert(QStringLiteral("recommended"), true);
+        } else {
+            option.insert(QStringLiteral("label"), QString());
         }
-        return parts.join(QStringLiteral("；"));
+        // 保留下标：wire 里的 optionIndexes 直接对应原 options 数组下标。
+        options.append(option);
     }
-    if (value.isNull() || value.isUndefined())
-        return QString();
-    return value.toVariant().toString();
+    return options;
+}
+
+QString formatAgentQuestionHumanAnswer(const QJsonObject &question, const QJsonObject &answer)
+{
+    const QString kind = answer.value(QStringLiteral("kind")).toString();
+    if (kind == QLatin1String("option"))
+        return agentQuestionOptionLabels(question, answer.value(QStringLiteral("optionIndexes")).toArray());
+    if (kind == QLatin1String("custom"))
+        return answer.value(QStringLiteral("text")).toString();
+    return QString();
+}
+
+QString formatAgentQuestionTimeoutAnswer(const QJsonObject &question, const QJsonObject &answer)
+{
+    const QString kind = answer.value(QStringLiteral("kind")).toString();
+    if (kind == QLatin1String("timeout-default")) {
+        const QString labels =
+            agentQuestionOptionLabels(question, answer.value(QStringLiteral("optionIndexes")).toArray());
+        return labels.isEmpty() ? QStringLiteral("超时，无默认答案")
+                                : QStringLiteral("超时，自动选择：%1").arg(labels);
+    }
+    if (kind == QLatin1String("timeout-forced")) {
+        const QString labels =
+            agentQuestionOptionLabels(question, answer.value(QStringLiteral("optionIndexes")).toArray());
+        return labels.isEmpty() ? QStringLiteral("超时，无默认答案")
+                                : QStringLiteral("超时，强制选择：%1").arg(labels);
+    }
+    return QStringLiteral("超时，无默认答案");
+}
+
+QString formatAgentQuestionLogAnswer(const QJsonObject &decidedAnswer)
+{
+    const QString kind = decidedAnswer.value(QStringLiteral("kind")).toString();
+    QStringList labels;
+    for (const QJsonValue &value : decidedAnswer.value(QStringLiteral("labels")).toArray()) {
+        const QString label = value.toString();
+        if (!label.isEmpty())
+            labels.append(label);
+    }
+    if (kind == QLatin1String("timeout-default"))
+        return labels.isEmpty() ? QStringLiteral("超时，无默认答案")
+                                : QStringLiteral("超时，自动选择：%1").arg(labels.join(QStringLiteral("、")));
+    if (kind == QLatin1String("timeout-forced"))
+        return labels.isEmpty() ? QStringLiteral("超时，无默认答案")
+                                : QStringLiteral("超时，强制选择：%1").arg(labels.join(QStringLiteral("、")));
+    return QStringLiteral("超时，无默认答案");
+}
+
+QVariantList agentQuestionVariantList(const QVariant &value)
+{
+    if (value.userType() == QMetaType::QVariantList)
+        return value.toList();
+    if (value.canConvert<QJsonArray>())
+        return value.value<QJsonArray>().toVariantList();
+    return value.toList();
+}
+
+QVariantMap buildAgentQuestionCardMap(const QString &requestId,
+                                      int index,
+                                      int count,
+                                      const QJsonObject &question,
+                                      const QString &sessionKey,
+                                      qint64 createdAtMs,
+                                      qint64 expiresAtMs)
+{
+    QVariantMap card;
+    card.insert(QStringLiteral("cardId"), GatewayClient::agentQuestionCardId(requestId, index, count));
+    card.insert(QStringLiteral("requestId"), requestId);
+    card.insert(QStringLiteral("index"), index);
+    card.insert(QStringLiteral("question"), question.value(QStringLiteral("question")).toString());
+    card.insert(QStringLiteral("header"), question.value(QStringLiteral("header")).toString());
+    card.insert(QStringLiteral("options"),
+                agentQuestionOptionsFromJson(question.value(QStringLiteral("options")).toArray()));
+    card.insert(QStringLiteral("multiSelect"),
+                question.value(QStringLiteral("multiSelect")).toBool(false));
+    // 原生协议没有 allow_text；自由输入始终可用。
+    card.insert(QStringLiteral("allowText"), true);
+    card.insert(QStringLiteral("sessionKey"), sessionKey);
+    card.insert(QStringLiteral("createdAtMs"), createdAtMs);
+    card.insert(QStringLiteral("expiresAtMs"), expiresAtMs);
+    return card;
 }
 
 } // namespace
@@ -1151,6 +1215,16 @@ GatewayClient::GatewayClient(QObject *parent)
                 m_session.buildChatHistoryParams(viewKey));
             m_toolResultRefreshReqSessions.insert(retryId, viewKey);
         });
+    });
+
+    m_agentQuestionExpiryTimer.setSingleShot(true);
+    connect(&m_agentQuestionExpiryTimer, &QTimer::timeout, this,
+            &GatewayClient::processExpiredAgentQuestions);
+
+    m_agentQuestionLogRefreshTimer.setSingleShot(true);
+    m_agentQuestionLogRefreshTimer.setInterval(300);
+    connect(&m_agentQuestionLogRefreshTimer, &QTimer::timeout, this, [this]() {
+        refreshAgentQuestionLog();
     });
 
     m_socket->setMaxAllowedIncomingFrameSize(std::numeric_limits<quint64>::max());
@@ -4005,10 +4079,20 @@ void GatewayClient::setCurrentViewSessionKeyInternal(const QString &key)
     m_currentViewSessionKey = trimmed;
     emit currentViewSessionChanged();
     updateChatRunningForCurrentSession();
-    if (m_state == Connected && !trimmed.isEmpty())
+    if (m_state == Connected && !trimmed.isEmpty()) {
         m_visibleHistoryRefreshTimer.start();
-    else
+        m_agentQuestionLogRefreshTimer.start();
+    } else {
         m_visibleHistoryRefreshTimer.stop();
+        if (m_state == Connected)
+            m_agentQuestionLogRefreshTimer.stop();
+    }
+    if (m_state == Connected) {
+        QTimer::singleShot(0, this, [this]() {
+            if (m_state == Connected)
+                syncPendingAgentQuestionsForCurrentSession();
+        });
+    }
 }
 
 QVariantMap GatewayClient::agentInfoById(const QString &agentId) const
@@ -6409,38 +6493,632 @@ void GatewayClient::abortChat(const QString &sessionKey)
     m_chatAbortReqSession.insert(reqId, key);
 }
 
-void GatewayClient::resolveQuestion(const QString &toolCallId, const QString &answer)
-{
-    if (m_state != Connected) {
-        emit errorOccurred(QStringLiteral("尚未连接到服务器，无法提交回答"));
-        return;
-    }
-    const QString id = toolCallId.trimmed();
-    if (id.isEmpty())
-        return;
+// ═══════════════════════════════════════════════════════════════════════
+//  原生 agent.question.* 提问协议
+// ═══════════════════════════════════════════════════════════════════════
 
-    QJsonObject params;
-    params[QStringLiteral("toolCallId")] = id;
-    params[QStringLiteral("answer")] = answer;
-    if (sendRequest(QStringLiteral("medclaw.question.resolve"), params).isEmpty())
-        emit errorOccurred(QStringLiteral("回答提交失败，请重试"));
+QString GatewayClient::agentQuestionCardId(const QString &requestId, int index, int count)
+{
+    if (count <= 1)
+        return requestId;
+    return QStringLiteral("%1#%2").arg(requestId).arg(index);
 }
 
-void GatewayClient::skipQuestion(const QString &toolCallId)
+QString GatewayClient::activeAgentQuestionSessionKey() const
 {
-    if (m_state != Connected) {
-        emit errorOccurred(QStringLiteral("尚未连接到服务器，无法跳过提问"));
+    return currentUiSessionKey().trimmed();
+}
+
+bool GatewayClient::agentQuestionMatchesCurrentSession(const QString &sessionKey) const
+{
+    const QString requestKey = sessionKey.trimmed();
+    if (requestKey.isEmpty())
+        return true;
+    const QString activeKey = activeAgentQuestionSessionKey();
+    if (activeKey.isEmpty())
+        return false;
+    return requestKey == activeKey;
+}
+
+QVariantList GatewayClient::buildAgentQuestionCards(const QString &requestId,
+                                                    const QJsonArray &questions,
+                                                    const QString &sessionKey,
+                                                    qint64 createdAtMs,
+                                                    qint64 expiresAtMs) const
+{
+    QVariantList cards;
+    const int count = questions.size();
+    for (int i = 0; i < count; ++i) {
+        cards.append(buildAgentQuestionCardMap(requestId,
+                                               i,
+                                               count,
+                                               questions.at(i).toObject(),
+                                               sessionKey,
+                                               createdAtMs,
+                                               expiresAtMs));
+    }
+    return cards;
+}
+
+void GatewayClient::handleAgentQuestionRequested(const QJsonObject &payload)
+{
+    const QString id = payload.value(QStringLiteral("id")).toString().trimmed();
+    const QJsonObject request = payload.value(QStringLiteral("request")).toObject();
+    const QJsonArray questions = request.value(QStringLiteral("questions")).toArray();
+    if (id.isEmpty() || questions.isEmpty()) {
+        qWarning().noquote()
+            << "[Gateway][agent.question] requested ignored (missing id/questions)";
         return;
     }
-    const QString id = toolCallId.trimmed();
-    if (id.isEmpty())
+    const QString sessionKey = request.value(QStringLiteral("sessionKey")).toString().trimmed();
+    const QString agentId = request.value(QStringLiteral("agentId")).toString();
+    const qint64 createdAtMs =
+        agentQuestionJsonInt64(payload.value(QStringLiteral("createdAtMs")));
+    const qint64 expiresAtMs =
+        agentQuestionJsonInt64(payload.value(QStringLiteral("expiresAtMs")));
+    const int count = questions.size();
+
+    auto it = m_pendingAgentQuestions.find(id);
+    if (it == m_pendingAgentQuestions.end()) {
+        PendingAgentQuestion pending;
+        pending.id = id;
+        pending.sessionKey = sessionKey;
+        pending.agentId = agentId;
+        pending.createdAtMs = createdAtMs;
+        pending.expiresAtMs = expiresAtMs;
+        pending.questions = questions;
+        m_pendingAgentQuestions.insert(id, pending);
+    } else {
+        const int oldCount = it->questions.size();
+        for (int i = 0; i < oldCount; ++i) {
+            const QString oldCardId = agentQuestionCardId(id, i, oldCount);
+            m_agentQuestionCardRequest.remove(oldCardId);
+            m_agentQuestionCardIndex.remove(oldCardId);
+        }
+        it->sessionKey = sessionKey;
+        it->agentId = agentId;
+        it->createdAtMs = createdAtMs;
+        it->expiresAtMs = expiresAtMs;
+        it->questions = questions;
+        for (auto answerIt = it->answers.begin(); answerIt != it->answers.end();) {
+            if (answerIt.key() < 0 || answerIt.key() >= count)
+                answerIt = it->answers.erase(answerIt);
+            else
+                ++answerIt;
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const QString cardId = agentQuestionCardId(id, i, count);
+        m_agentQuestionCardRequest.insert(cardId, id);
+        m_agentQuestionCardIndex.insert(cardId, i);
+    }
+    qInfo().noquote() << "[Gateway][agent.question] requested id=" << id
+                      << "session=" << sessionKey
+                      << "questions=" << count
+                      << "expiresAtMs=" << expiresAtMs
+                      << "matchesCurrent=" << agentQuestionMatchesCurrentSession(sessionKey);
+    scheduleAgentQuestionExpiryTimer();
+    if (!agentQuestionMatchesCurrentSession(sessionKey))
         return;
 
+    const PendingAgentQuestion pending = m_pendingAgentQuestions.value(id);
+    const QVariantList cards = buildAgentQuestionCards(id,
+                                                       pending.questions,
+                                                       pending.sessionKey,
+                                                       pending.createdAtMs,
+                                                       pending.expiresAtMs);
+    QVariantList pendingCards;
+    for (const QVariant &value : cards) {
+        const QVariantMap card = value.toMap();
+        if (!pending.answers.contains(card.value(QStringLiteral("index")).toInt()))
+            pendingCards.append(card);
+    }
+    if (!pendingCards.isEmpty())
+        emit agentQuestionRequested(id, sessionKey, pendingCards, createdAtMs, expiresAtMs);
+}
+
+bool GatewayClient::answerAgentQuestion(const QString &questionId,
+                                        const QVariantMap &answer)
+{
+    const QString cardId = questionId.trimmed();
+    const QString requestId = m_agentQuestionCardRequest.value(cardId);
+    const int index = m_agentQuestionCardIndex.value(cardId, -1);
+    if (requestId.isEmpty() || index < 0) {
+        qWarning().noquote() << "[Gateway][agent.question] answer ignored (unknown card)"
+                             << cardId;
+        return false;
+    }
+    auto it = m_pendingAgentQuestions.find(requestId);
+    if (it == m_pendingAgentQuestions.end()) {
+        qWarning().noquote() << "[Gateway][agent.question] answer ignored (not pending)"
+                             << requestId;
+        return false;
+    }
+    PendingAgentQuestion &pending = it.value();
+    if (pending.resolveSent) {
+        qWarning().noquote() << "[Gateway][agent.question] answer ignored (already submitted)"
+                             << requestId;
+        return false;
+    }
+    if (index < 0 || index >= pending.questions.size())
+        return false;
+
+    const QJsonObject spec = pending.questions.at(index).toObject();
+    const QJsonArray options = spec.value(QStringLiteral("options")).toArray();
+    const bool multi = spec.value(QStringLiteral("multiSelect")).toBool(false);
+    const QString kind = answer.value(QStringLiteral("kind")).toString().trimmed();
+    QJsonObject wireAnswer;
+
+    if (kind == QLatin1String("option")) {
+        const QVariantList rawIndexes =
+            agentQuestionVariantList(answer.value(QStringLiteral("optionIndexes")));
+        QList<int> indexes;
+        for (const QVariant &value : rawIndexes) {
+            bool ok = false;
+            const int idx = value.toInt(&ok);
+            if (!ok || idx < 0 || idx >= options.size()) {
+                qWarning().noquote() << "[Gateway][agent.question] invalid option index"
+                                     << value << "for request" << requestId
+                                     << "question" << index << "options" << options.size();
+                return false;
+            }
+            if (!indexes.contains(idx))
+                indexes.append(idx);
+        }
+        if (indexes.isEmpty()) {
+            qWarning().noquote() << "[Gateway][agent.question] empty option answer rejected"
+                                 << requestId << "question" << index;
+            return false;
+        }
+        if (!multi && indexes.size() > 1) {
+            qWarning().noquote()
+                << "[Gateway][agent.question] single-select got multiple indexes; keeping first"
+                << requestId << "question" << index;
+            indexes = QList<int>{indexes.first()};
+        }
+        QJsonArray wireIndexes;
+        for (int idx : indexes)
+            wireIndexes.append(idx);
+        wireAnswer.insert(QStringLiteral("kind"), QStringLiteral("option"));
+        wireAnswer.insert(QStringLiteral("optionIndexes"), wireIndexes);
+    } else if (kind == QLatin1String("custom")) {
+        const QString text = answer.value(QStringLiteral("text")).toString();
+        const bool skipped = answer.value(QStringLiteral("skipped")).toBool();
+        if (text.trimmed().isEmpty() && !skipped) {
+            qWarning().noquote()
+                << "[Gateway][agent.question] empty custom answer rejected (not skipped)"
+                << requestId << "question" << index;
+            return false;
+        }
+        wireAnswer.insert(QStringLiteral("kind"), QStringLiteral("custom"));
+        wireAnswer.insert(QStringLiteral("text"), text);
+    } else {
+        qWarning().noquote() << "[Gateway][agent.question] unsupported answer kind"
+                             << kind << "for request" << requestId;
+        return false;
+    }
+
+    pending.answers.insert(index, wireAnswer);
+    qInfo().noquote() << "[Gateway][agent.question] answer stored id=" << requestId
+                      << "index=" << index
+                      << "answered=" << pending.answers.size()
+                      << "/" << pending.questions.size();
+    flushPendingAgentQuestionResolves();
+    return true;
+}
+
+QVariantList GatewayClient::pendingAgentQuestions() const
+{
+    QVariantList out;
+    for (auto it = m_pendingAgentQuestions.cbegin();
+         it != m_pendingAgentQuestions.cend();
+         ++it) {
+        if (it->resolveSent)
+            continue;
+        if (!agentQuestionMatchesCurrentSession(it->sessionKey))
+            continue;
+        const int count = it->questions.size();
+        for (int i = 0; i < count; ++i) {
+            if (it->answers.contains(i))
+                continue;
+            out.append(buildAgentQuestionCardMap(it->id,
+                                                 i,
+                                                 count,
+                                                 it->questions.at(i).toObject(),
+                                                 it->sessionKey,
+                                                 it->createdAtMs,
+                                                 it->expiresAtMs));
+        }
+    }
+    return out;
+}
+
+void GatewayClient::syncPendingAgentQuestionsForCurrentSession()
+{
+    if (m_pendingAgentQuestions.isEmpty())
+        return;
+    QStringList requestIds;
+    for (auto it = m_pendingAgentQuestions.cbegin();
+         it != m_pendingAgentQuestions.cend();
+         ++it) {
+        if (it->resolveSent)
+            continue;
+        if (!agentQuestionMatchesCurrentSession(it->sessionKey))
+            continue;
+        requestIds.append(it.key());
+    }
+    for (const QString &id : requestIds) {
+        const PendingAgentQuestion pending = m_pendingAgentQuestions.value(id);
+        const int count = pending.questions.size();
+        QVariantList cards;
+        for (int i = 0; i < count; ++i) {
+            if (pending.answers.contains(i))
+                continue;
+            cards.append(buildAgentQuestionCardMap(id,
+                                                   i,
+                                                   count,
+                                                   pending.questions.at(i).toObject(),
+                                                   pending.sessionKey,
+                                                   pending.createdAtMs,
+                                                   pending.expiresAtMs));
+        }
+        if (!cards.isEmpty()) {
+            emit agentQuestionRequested(id,
+                                        pending.sessionKey,
+                                        cards,
+                                        pending.createdAtMs,
+                                        pending.expiresAtMs);
+        }
+    }
+}
+
+void GatewayClient::flushPendingAgentQuestionResolves()
+{
+    if (m_state != Connected)
+        return;
+    QStringList requestIds;
+    for (auto it = m_pendingAgentQuestions.cbegin();
+         it != m_pendingAgentQuestions.cend();
+         ++it) {
+        if (it->resolveSent || it->questions.isEmpty())
+            continue;
+        if (it->answers.size() < it->questions.size())
+            continue;
+        requestIds.append(it.key());
+    }
+    for (const QString &id : requestIds) {
+        auto it = m_pendingAgentQuestions.find(id);
+        if (it == m_pendingAgentQuestions.end() || it->resolveSent)
+            continue;
+        PendingAgentQuestion &pending = it.value();
+        QJsonArray answers;
+        bool complete = true;
+        for (int i = 0; i < pending.questions.size(); ++i) {
+            if (!pending.answers.contains(i)) {
+                complete = false;
+                break;
+            }
+            answers.append(pending.answers.value(i));
+        }
+        if (!complete || answers.size() != pending.questions.size())
+            continue;
+        QJsonObject params;
+        params.insert(QStringLiteral("id"), pending.id);
+        params.insert(QStringLiteral("answers"), answers);
+        const QString reqId = sendRequest(QStringLiteral("agent.question.resolve"), params);
+        if (reqId.isEmpty())
+            continue;
+        pending.resolveSent = true;
+        m_agentQuestionResolveReqIds.insert(reqId, pending.id);
+        qInfo().noquote() << "[Gateway][agent.question] resolve sent id=" << pending.id
+                          << "answers=" << answers.size();
+    }
+}
+
+void GatewayClient::handleAgentQuestionResolved(const QJsonObject &payload)
+{
+    const QString id = payload.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty())
+        return;
+    const QJsonObject decision = payload.value(QStringLiteral("decision")).toObject();
+    const QString decidedBy = decision.value(QStringLiteral("decidedBy")).toString();
+    const QJsonArray answers = decision.value(QStringLiteral("answers")).toArray();
+    const QJsonObject request = payload.value(QStringLiteral("request")).toObject();
+    QJsonArray questions = request.value(QStringLiteral("questions")).toArray();
+    const QString sessionKey = request.value(QStringLiteral("sessionKey")).toString().trimmed();
+    const QString resolvedBy = payload.value(QStringLiteral("resolvedBy")).toString();
+    const qint64 ts = agentQuestionJsonInt64(payload.value(QStringLiteral("ts")),
+                                             QDateTime::currentMSecsSinceEpoch());
+
+    PendingAgentQuestion pending;
+    bool hadPending = false;
+    auto it = m_pendingAgentQuestions.find(id);
+    if (it != m_pendingAgentQuestions.end()) {
+        pending = it.value();
+        hadPending = true;
+        m_pendingAgentQuestions.erase(it);
+    }
+    if (questions.isEmpty() && hadPending)
+        questions = pending.questions;
+    const QString effectiveSessionKey =
+        sessionKey.isEmpty() && hadPending ? pending.sessionKey : sessionKey;
+    const int count = questions.size();
+    for (int i = 0; i < count; ++i) {
+        const QString cardId = agentQuestionCardId(id, i, count);
+        m_agentQuestionCardRequest.remove(cardId);
+        m_agentQuestionCardIndex.remove(cardId);
+    }
+    if (count == 0) {
+        qWarning().noquote() << "[Gateway][agent.question] resolved ignored (no specs)" << id;
+        scheduleAgentQuestionExpiryTimer();
+        return;
+    }
+
+    QVariantList results;
+    for (int i = 0; i < count; ++i) {
+        const QJsonObject question = questions.at(i).toObject();
+        const QJsonObject answer =
+            i < answers.size() ? answers.at(i).toObject() : QJsonObject();
+        const QString kind = answer.value(QStringLiteral("kind")).toString();
+        QString status;
+        QString display;
+        if (decidedBy == QLatin1String("timeout")
+            || kind.startsWith(QLatin1String("timeout"))) {
+            status = QStringLiteral("timeout");
+            display = formatAgentQuestionTimeoutAnswer(question, answer);
+        } else if (kind == QLatin1String("custom")
+                   && answer.value(QStringLiteral("text")).toString().trimmed().isEmpty()) {
+            status = QStringLiteral("skipped");
+            display = QString();
+        } else {
+            status = QStringLiteral("answered");
+            display = formatAgentQuestionHumanAnswer(question, answer);
+        }
+        QVariantMap row;
+        row.insert(QStringLiteral("questionId"), agentQuestionCardId(id, i, count));
+        row.insert(QStringLiteral("status"), status);
+        row.insert(QStringLiteral("answer"), display);
+        results.append(row);
+    }
+    qInfo().noquote() << "[Gateway][agent.question] resolved id=" << id
+                      << "decidedBy=" << decidedBy
+                      << "resolvedBy=" << resolvedBy
+                      << "session=" << sessionKey;
+    if (decidedBy == QLatin1String("timeout")
+        && !effectiveSessionKey.isEmpty()
+        && agentQuestionMatchesCurrentSession(effectiveSessionKey)) {
+        // 该超时已经由 resolved 事件展示过，之后 log.get 不要再补一条重复结果行。
+        m_resolvedAgentQuestionTimeoutKeys.insert(effectiveSessionKey + QLatin1Char('|') + id);
+    }
+    emit agentQuestionResolved(id, results, resolvedBy, ts);
+    scheduleAgentQuestionExpiryTimer();
+}
+
+void GatewayClient::handleAgentQuestionResolveError(const QString &requestId,
+                                                    const QString &error)
+{
+    const QString id = requestId.trimmed();
+    if (id.isEmpty())
+        return;
+    PendingAgentQuestion pending;
+    bool hadPending = false;
+    auto it = m_pendingAgentQuestions.find(id);
+    if (it != m_pendingAgentQuestions.end()) {
+        pending = it.value();
+        hadPending = true;
+        m_pendingAgentQuestions.erase(it);
+    }
+    QStringList cardIds;
+    if (hadPending) {
+        const int count = pending.questions.size();
+        for (int i = 0; i < count; ++i)
+            cardIds.append(agentQuestionCardId(id, i, count));
+    } else {
+        for (auto cardIt = m_agentQuestionCardRequest.cbegin();
+             cardIt != m_agentQuestionCardRequest.cend();
+             ++cardIt) {
+            if (cardIt.value() == id)
+                cardIds.append(cardIt.key());
+        }
+        cardIds.sort();
+    }
+    for (const QString &cardId : cardIds) {
+        m_agentQuestionCardRequest.remove(cardId);
+        m_agentQuestionCardIndex.remove(cardId);
+    }
+    const bool expired =
+        error.contains(QStringLiteral("unknown or expired"), Qt::CaseInsensitive)
+        || error.contains(QStringLiteral("expired question"), Qt::CaseInsensitive);
+    QVariantList results;
+    for (const QString &cardId : cardIds) {
+        QVariantMap row;
+        row.insert(QStringLiteral("questionId"), cardId);
+        row.insert(QStringLiteral("status"),
+                   expired ? QStringLiteral("timeout") : QStringLiteral("error"));
+        row.insert(QStringLiteral("answer"),
+                   expired ? QStringLiteral("问题已过期或已被处理")
+                           : (error.isEmpty() ? QStringLiteral("提交失败") : error));
+        results.append(row);
+    }
+    qWarning().noquote() << "[Gateway][agent.question] resolve failed id=" << id
+                         << "error=" << error;
+    if (!results.isEmpty())
+        emit agentQuestionResolveFailed(id, results, error);
+    scheduleAgentQuestionExpiryTimer();
+}
+
+void GatewayClient::refreshAgentQuestionLog()
+{
+    if (m_state != Connected)
+        return;
+    const QString sessionKey = activeAgentQuestionSessionKey();
+    if (sessionKey.isEmpty())
+        return;
+    for (auto it = m_agentQuestionLogReqSessions.cbegin();
+         it != m_agentQuestionLogReqSessions.cend();
+         ++it) {
+        if (it.value() == sessionKey)
+            return;
+    }
     QJsonObject params;
-    params[QStringLiteral("toolCallId")] = id;
-    params[QStringLiteral("skipped")] = true;
-    if (sendRequest(QStringLiteral("medclaw.question.resolve"), params).isEmpty())
-        emit errorOccurred(QStringLiteral("跳过提问失败，请重试"));
+    params.insert(QStringLiteral("sessionKey"), sessionKey);
+    const qint64 last = m_agentQuestionLogLastQueryMs.value(sessionKey, 0);
+    if (last > 0)
+        params.insert(QStringLiteral("sinceMs"), last);
+    const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
+    const QString reqId = sendRequest(QStringLiteral("agent.question.log.get"), params);
+    if (reqId.isEmpty())
+        return;
+    m_agentQuestionLogReqSessions.insert(reqId, sessionKey);
+    m_agentQuestionLogReqStartedMs.insert(reqId, startedMs);
+}
+
+void GatewayClient::handleAgentQuestionLogResponse(const QString &requestId,
+                                                   const QJsonObject &payload)
+{
+    const QString sessionKey = m_agentQuestionLogReqSessions.take(requestId);
+    const qint64 startedMs = m_agentQuestionLogReqStartedMs.take(requestId);
+    if (sessionKey.isEmpty())
+        return;
+    if (sessionKey != activeAgentQuestionSessionKey()) {
+        // 查询期间用户切走了：不推进 sinceMs，等下次切回该会话再拉。
+        return;
+    }
+    const QJsonArray rawEntries = payload.value(QStringLiteral("entries")).toArray();
+    const qint64 previousLast = m_agentQuestionLogLastQueryMs.value(sessionKey, 0);
+    if (startedMs > 0)
+        m_agentQuestionLogLastQueryMs.insert(sessionKey, startedMs);
+    if (!rawEntries.isEmpty())
+        m_agentQuestionLogEmptyRetries.remove(sessionKey);
+
+    QVariantList entries;
+    for (const QJsonValue &value : rawEntries) {
+        const QJsonObject entry = value.toObject();
+        const QString entryId = entry.value(QStringLiteral("id")).toString().trimmed();
+        if (entryId.isEmpty())
+            continue;
+        const QString recordId = entryId.section(QLatin1Char(':'), 0, 0);
+        if (!recordId.isEmpty()
+            && m_resolvedAgentQuestionTimeoutKeys.contains(
+                sessionKey + QLatin1Char('|') + recordId)) {
+            continue;
+        }
+        const QString dedupeKey = sessionKey + QLatin1Char('|') + entryId;
+        if (m_seenAgentQuestionLogIds.contains(dedupeKey))
+            continue;
+        m_seenAgentQuestionLogIds.insert(dedupeKey);
+
+        QVariantMap row;
+        row.insert(QStringLiteral("questionId"),
+                   QStringLiteral("timeout-log:") + dedupeKey);
+        row.insert(QStringLiteral("question"),
+                   entry.value(QStringLiteral("question")).toString());
+        row.insert(QStringLiteral("header"),
+                   entry.value(QStringLiteral("header")).toString());
+        QVariantList options;
+        for (const QJsonValue &labelValue :
+             entry.value(QStringLiteral("optionLabels")).toArray()) {
+            QVariantMap option;
+            option.insert(QStringLiteral("label"), labelValue.toString());
+            options.append(option);
+        }
+        row.insert(QStringLiteral("options"), options);
+        row.insert(QStringLiteral("status"), QStringLiteral("timeout"));
+        row.insert(QStringLiteral("answer"),
+                   formatAgentQuestionLogAnswer(
+                       entry.value(QStringLiteral("decidedAnswer")).toObject()));
+        row.insert(QStringLiteral("sessionKey"), sessionKey);
+        row.insert(QStringLiteral("requestedAtMs"),
+                   agentQuestionJsonInt64(entry.value(QStringLiteral("requestedAtMs"))));
+        row.insert(QStringLiteral("decidedAtMs"),
+                   agentQuestionJsonInt64(entry.value(QStringLiteral("decidedAtMs"))));
+        entries.append(row);
+    }
+    if (!entries.isEmpty())
+        emit agentQuestionTimeoutLogReceived(sessionKey, entries);
+
+    // 日志写入是 fire-and-forget，resolved 广播可能先于落盘；
+    // 重连后查询为空时延迟补拉一次（每会话最多一次，避免空转）。
+    if (rawEntries.isEmpty() && previousLast > 0) {
+        const int retries = m_agentQuestionLogEmptyRetries.value(sessionKey, 0);
+        if (retries < 1) {
+            m_agentQuestionLogEmptyRetries.insert(sessionKey, retries + 1);
+            QTimer::singleShot(2500, this, [this, sessionKey]() {
+                if (m_state == Connected && activeAgentQuestionSessionKey() == sessionKey)
+                    refreshAgentQuestionLog();
+            });
+        }
+    }
+}
+
+void GatewayClient::scheduleAgentQuestionExpiryTimer()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    qint64 nextExpiry = 0;
+    bool hasExpired = false;
+    for (auto it = m_pendingAgentQuestions.cbegin();
+         it != m_pendingAgentQuestions.cend();
+         ++it) {
+        if (it->expiresAtMs <= 0)
+            continue;
+        if (it->expiresAtMs <= now) {
+            hasExpired = true;
+            continue;
+        }
+        if (nextExpiry == 0 || it->expiresAtMs < nextExpiry)
+            nextExpiry = it->expiresAtMs;
+    }
+    if (hasExpired) {
+        m_agentQuestionExpiryTimer.stop();
+        QTimer::singleShot(0, this, &GatewayClient::processExpiredAgentQuestions);
+        return;
+    }
+    if (nextExpiry == 0) {
+        m_agentQuestionExpiryTimer.stop();
+        return;
+    }
+    const qint64 delay = qBound<qint64>(qint64(1), nextExpiry - now, qint64(60000));
+    m_agentQuestionExpiryTimer.start(static_cast<int>(delay));
+}
+
+void GatewayClient::processExpiredAgentQuestions()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList expiredIds;
+    for (auto it = m_pendingAgentQuestions.cbegin();
+         it != m_pendingAgentQuestions.cend();
+         ++it) {
+        if (it->expiresAtMs > 0 && it->expiresAtMs <= now)
+            expiredIds.append(it.key());
+    }
+    for (const QString &id : expiredIds) {
+        auto it = m_pendingAgentQuestions.find(id);
+        if (it == m_pendingAgentQuestions.end())
+            continue;
+        const PendingAgentQuestion pending = it.value();
+        m_pendingAgentQuestions.erase(it);
+        const int count = pending.questions.size();
+        QVariantList results;
+        for (int i = 0; i < count; ++i) {
+            const QString cardId = agentQuestionCardId(id, i, count);
+            m_agentQuestionCardRequest.remove(cardId);
+            m_agentQuestionCardIndex.remove(cardId);
+            QVariantMap row;
+            row.insert(QStringLiteral("questionId"), cardId);
+            row.insert(QStringLiteral("status"), QStringLiteral("timeout"));
+            row.insert(QStringLiteral("answer"), QStringLiteral("等待超时"));
+            results.append(row);
+        }
+        qInfo().noquote() << "[Gateway][agent.question] locally expired id=" << id
+                          << "session=" << pending.sessionKey;
+        if (!results.isEmpty() && agentQuestionMatchesCurrentSession(pending.sessionKey)) {
+            if (!pending.sessionKey.isEmpty())
+                m_resolvedAgentQuestionTimeoutKeys.insert(
+                    pending.sessionKey + QLatin1Char('|') + id);
+            emit agentQuestionResolved(id, results, QString(), now);
+        }
+    }
+    scheduleAgentQuestionExpiryTimer();
 }
 
 /**
@@ -6546,6 +7224,10 @@ void GatewayClient::onDisconnected()
     m_chatSendReqSession.clear();
     m_chatSendReqMessage.clear();
     m_chatAbortReqSession.clear();
+    m_agentQuestionResolveReqIds.clear();
+    m_agentQuestionLogReqSessions.clear();
+    m_agentQuestionLogReqStartedMs.clear();
+    m_agentQuestionLogRefreshTimer.stop();
     m_activeChatRunId.clear();
     m_activeChatSessionKey.clear();
     m_recentlyAbortedChatSessionKey.clear();
@@ -6805,17 +7487,6 @@ void GatewayClient::emitToolCallEvent(const QString &toolName,
                                       const QString &toolArgs,
                                       const QString &toolCallId)
 {
-    if (toolName == QLatin1String("ask_user")) {
-        QString question;
-        QString header;
-        QVariantList options;
-        bool multi = false;
-        bool allowText = true;
-        if (parseAskUserCard(toolArgs, &question, &options, &multi, &allowText, &header)) {
-            emit questionAsked(toolCallId, question, options, multi, allowText, header);
-            return;
-        }
-    }
     if (toolName == QLatin1String("imaging_viewer")) {
         const QJsonObject call = parseToolArguments(toolArgs);
         const QString action = call.value(QStringLiteral("action")).toString().trimmed().toLower();
@@ -6844,28 +7515,6 @@ void GatewayClient::emitToolResultEvent(const QString &toolName,
                                         const QString &toolCallId,
                                         bool isError)
 {
-    if (toolName == QLatin1String("ask_user")) {
-        QString status = QStringLiteral("answered");
-        QString answer = content;
-        const QJsonDocument document = QJsonDocument::fromJson(content.toUtf8());
-        if (document.isObject()) {
-            const QJsonObject object = document.object();
-            const QString reported = object.value(QStringLiteral("status")).toString();
-            if (!reported.isEmpty())
-                status = reported;
-            answer = formatAskAnswer(object.value(QStringLiteral("answer")));
-        }
-        if (status == QLatin1String("skipped") && answer.isEmpty())
-            answer = QStringLiteral("已跳过");
-        if (status == QLatin1String("timeout") && answer.isEmpty())
-            answer = QStringLiteral("等待超时");
-        if (status == QLatin1String("aborted") && answer.isEmpty())
-            answer = QStringLiteral("已取消");
-        if (answer.isEmpty())
-            answer = content;
-        emit questionResolved(toolCallId, status, answer);
-        return;
-    }
     emit toolResultReceived(toolName, content, toolCallId, isError);
 }
 
@@ -6905,6 +7554,16 @@ void GatewayClient::handleEvent(const QJsonObject &msg)
     if (event == QLatin1String("sessions.changed")) {
         rememberCollaborationChildSessionHint(payload);
         refreshSessions();
+        return;
+    }
+
+    // ── 原生 agent.question.* 广播事件 ──
+    if (event == QLatin1String("agent.question.requested")) {
+        handleAgentQuestionRequested(payload);
+        return;
+    }
+    if (event == QLatin1String("agent.question.resolved")) {
+        handleAgentQuestionResolved(payload);
         return;
     }
 
@@ -7296,6 +7955,18 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
                                  << "error=" << errMsg;
         }
 
+        if (method == QLatin1String("agent.question.resolve")) {
+            const QString questionRequestId = m_agentQuestionResolveReqIds.take(id);
+            handleAgentQuestionResolveError(questionRequestId, errMsg);
+            return;
+        }
+        if (method == QLatin1String("agent.question.log.get")) {
+            m_agentQuestionLogReqSessions.remove(id);
+            m_agentQuestionLogReqStartedMs.remove(id);
+            qWarning().noquote() << "[Gateway][agent.question] log.get failed:" << errMsg;
+            return;
+        }
+
         if (method == QLatin1String("agents.create") && !m_pendingCreateName.isEmpty()) {
             emit agentCreated(m_pendingCreateName, false, errMsg, false);
             m_pendingCreateName.clear();
@@ -7550,6 +8221,11 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         refreshSkillMarketFolders();
         if (toolPolicyBusy() && !m_toolInstallBusy)
             refreshPendingToolPolicy();
+        // 重连后：把断线前已经凑齐答案但还没发出去的 resolve 补发；
+        // 对当前会话补拉离线期间发生的超时裁决日志；并恢复仍待答的问题卡。
+        flushPendingAgentQuestionResolves();
+        syncPendingAgentQuestionsForCurrentSession();
+        m_agentQuestionLogRefreshTimer.start();
         return;
     }
 
@@ -7559,6 +8235,15 @@ void GatewayClient::handleResponse(const QJsonObject &msg)
         << QString::fromUtf8(
                QJsonDocument(payload).toJson(QJsonDocument::Compact))
                .left(500);
+
+    if (method == QLatin1String("agent.question.resolve")) {
+        m_agentQuestionResolveReqIds.remove(id);
+        return;
+    }
+    if (method == QLatin1String("agent.question.log.get")) {
+        handleAgentQuestionLogResponse(id, payload);
+        return;
+    }
 
     // sessions.list 响应 → 委托 WsSession 解析
     if (method == QLatin1String("sessions.list")) {
@@ -8444,9 +9129,8 @@ bool GatewayClient::handleStructuredChatEvent(const QJsonObject &payload)
             qDebug().noquote() << "[Gateway] chat → toolCall:" << tName
                                << "id:" << tcId;
             rememberCronToolCall(tName, fullArgsStr, tcId);
-            // ask_user 的问题、imaging_viewer 的 path 都在参数里，不能截断。
-            const bool keepFullArgs = tName == QLatin1String("ask_user")
-                                      || tName == QLatin1String("imaging_viewer");
+            // imaging_viewer 的 path 在参数里，不能截断。
+            const bool keepFullArgs = tName == QLatin1String("imaging_viewer");
             emitToolCallEvent(tName, keepFullArgs ? fullArgsStr : argsStr, tcId);
         }
         // text 条目不在这里重复发射，因为流式 delta 已经推送过了

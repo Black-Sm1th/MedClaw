@@ -4249,8 +4249,24 @@ ApplicationWindow {
                 // 待答的 ask_user 问题：提问卡由 QML 渲染（见 AskUserCard），
                 // 这样卡片才能盖住下面的输入框。模型侧任何变更都要重算。
                 property var pendingQuestions: []
+                function currentQuestionSessionKey() {
+                    return String(wsClient.currentViewSessionKey
+                                  || wsClient.currentTaskSessionKey
+                                  || wsClient.currentSessionKey || "")
+                }
                 function refreshPendingQuestions() {
-                    pendingQuestions = chatModel.pendingQuestions()
+                    var active = currentQuestionSessionKey()
+                    var all = chatModel.pendingQuestions()
+                    var visible = []
+                    for (var i = 0; i < all.length; ++i) {
+                        var item = all[i]
+                        var sk = String(item.questionSessionKey || "")
+                        // 原生协议事件广播给所有客户端：只展示当前会话的问题。
+                        if (sk.length > 0 && sk !== active)
+                            continue
+                        visible.push(item)
+                    }
+                    pendingQuestions = visible
                 }
                 readonly property bool hasActiveTask: String(wsClient.currentTaskSessionKey || "").length > 0
                 /// 当前视图里是否真有任务在跑（主控任务或专家团子会话）。
@@ -6859,6 +6875,13 @@ ApplicationWindow {
                     function onCurrentViewSessionChanged() {
                         newTaskRec.beginChatSelectionSession(wsClient.currentTaskSessionKey || "")
                         newTaskRec.beginSidebarSessionSwitch()
+                        newTaskRec.refreshPendingQuestions()
+                    }
+                    function onCurrentTaskSessionChanged() {
+                        newTaskRec.refreshPendingQuestions()
+                    }
+                    function onCurrentSessionChanged() {
+                        newTaskRec.refreshPendingQuestions()
                     }
                     function onHistoryLoadStarted(sessionKey, sessionChanged) {
                         if (String(sessionKey || "") !== newTaskRec.currentSidebarSessionKey())
@@ -7085,15 +7108,16 @@ ApplicationWindow {
                     height: Math.max(implicitHeight, chatInputContainer.height)
                     z: 30
                     questions: newTaskRec.pendingQuestions
-                    onAnswered: function(id, answer) {
-                        // 先本地标记为已提交，卡片立刻切到下一题；
-                        // 网关回包后会再把它改成 answered。
-                        chatModel.resolveQuestion(id, "submitted", answer)
-                        wsClient.resolveQuestion(id, answer)
+                    onAnswered: function(id, answer, payload) {
+                        // 先交给通讯层校验/暂存；同一请求的所有题都答完后
+                        // 通讯层才整批发一次 agent.question.resolve。
+                        if (wsClient.answerAgentQuestion(id, payload))
+                            chatModel.resolveQuestion(id, "submitted", answer)
                     }
                     onSkipped: function(id) {
-                        chatModel.resolveQuestion(id, "skipped", "")
-                        wsClient.skipQuestion(id)
+                        // 原生协议没有 skip 方法：约定用空 custom 文本提交该题。
+                        if (wsClient.answerAgentQuestion(id, ({ kind: "custom", text: "", skipped: true })))
+                            chatModel.resolveQuestion(id, "skipped", "")
                     }
                 }
 

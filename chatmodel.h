@@ -37,8 +37,8 @@ struct ChatMessage
     bool isIntermediate = false;
     QVariantList artifacts; ///< Files created or modified during this turn.
 
-    // ── ask_user 提问卡 ───────────────────────────────────────────────
-    QString questionId;      ///< 与 toolCallId 相同，用于 question.resolve
+    // ── 提问卡 ────────────────────────────────────────────────────────
+    QString questionId;      ///< 问题唯一 id（UI 状态键；单题请求即事件 id）
     QString questionText;    ///< 问题正文
     QString questionHeader;  ///< 短标签（可选）
     QVariantList questionOptions; ///< [{label, description, recommended}]
@@ -46,6 +46,10 @@ struct ChatMessage
     bool questionAllowText = true;
     QString questionStatus;  ///< pending | submitted | answered | skipped | timeout | aborted | error | invalid | unavailable
     QString questionAnswer;  ///< 用户答案的展示文本
+    QString questionRequestId; ///< 原生 agent.question 协议的事件 id
+    int questionIndex = 0;     ///< 该问题在 request.questions[] 中的下标
+    QString questionSessionKey; ///< 问题所属 sessionKey（按当前会话过滤展示）
+    qint64 questionExpiresAtMs = 0; ///< 过期时间（epoch ms）
 };
 
 class ChatModel : public QAbstractListModel
@@ -78,7 +82,11 @@ public:
         QuestionMultiRole,
         QuestionAllowTextRole,
         QuestionStatusRole,
-        QuestionAnswerRole
+        QuestionAnswerRole,
+        QuestionRequestIdRole,
+        QuestionIndexRole,
+        QuestionSessionKeyRole,
+        QuestionExpiresAtMsRole
     };
 
     explicit ChatModel(QObject *parent = nullptr);
@@ -106,12 +114,23 @@ public:
                                  bool multi,
                                  bool allowText,
                                  const QString &header = QString());
+    /// 原生 agent.question.* 协议的问题卡：额外携带请求 id、题目下标、sessionKey 与过期时间。
+    /// status/answer 可用于直接插入已结束的结果行（例如重连后补拉到的超时日志）。
+    Q_INVOKABLE void addQuestionWithMeta(const QString &questionId,
+                                         const QString &question,
+                                         const QVariantList &options,
+                                         bool multi,
+                                         bool allowText,
+                                         const QString &header,
+                                         const QString &requestId,
+                                         int questionIndex,
+                                         const QString &sessionKey,
+                                         qint64 expiresAtMs,
+                                         const QString &status = QString(),
+                                         const QString &answer = QString());
     Q_INVOKABLE void resolveQuestion(const QString &toolCallId,
                                      const QString &status,
                                      const QString &answer);
-    /// 从 ask_user 的工具结果 JSON（{status, answer}）直接更新提问卡
-    Q_INVOKABLE void resolveQuestionFromContent(const QString &toolCallId,
-                                                const QString &content);
     Q_INVOKABLE bool hasQuestionId(const QString &toolCallId) const;
     Q_INVOKABLE void appendToLastMessage(const QString &text);
     Q_INVOKABLE void clear();

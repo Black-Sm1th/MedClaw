@@ -267,11 +267,18 @@ public:
     /// 中止当前会话正在执行的聊天运行（服务端仍保持连接）
     Q_INVOKABLE void abortChat(const QString &sessionKey = QString());
 
-    /// 回答 ask_user 提问（toolCallId 来自提问事件）
-    Q_INVOKABLE void resolveQuestion(const QString &toolCallId, const QString &answer);
+    // ── 原生 agent.question.* 提问协议 ──
+    /// 提交一道问题的结构化答案（cardId 来自 ChatModel.questionId）。
+    /// 同一请求的所有题都答完后，自动整批调用一次 agent.question.resolve。
+    Q_INVOKABLE bool answerAgentQuestion(const QString &questionId,
+                                         const QVariantMap &answer);
+    /// 当前会话仍待答的问题卡（用于切换会话/历史重载后恢复卡片）。
+    Q_INVOKABLE QVariantList pendingAgentQuestions() const;
+    /// 按当前会话重新拉取超时裁决日志（重连/切会话时也会自动调用）。
+    Q_INVOKABLE void refreshAgentQuestionLog();
+    /// 单题请求用事件 id 本身；多题请求用 `${id}#${index}`，保证每题卡片 id 唯一。
+    static QString agentQuestionCardId(const QString &requestId, int index, int count);
 
-    /// 跳过 ask_user 提问
-    Q_INVOKABLE void skipQuestion(const QString &toolCallId);
     /**
      * @brief 发送聊天消息
      * @param message    用户输入的消息文本
@@ -650,16 +657,23 @@ signals:
                             const QString &toolCallId,
                             bool isError); ///< 工具执行结果返回
 
-    // ── ask_user 提问 ──
-    void questionAsked(const QString &toolCallId,
-                       const QString &question,
-                       const QVariantList &options,
-                       bool multi,
-                       bool allowText,
-                       const QString &header);
-    void questionResolved(const QString &toolCallId,
-                          const QString &status,
-                          const QString &answer);
+    // ── 原生 agent.question.* 提问事件 ──
+    void agentQuestionRequested(const QString &requestId,
+                                const QString &sessionKey,
+                                const QVariantList &questions,
+                                qint64 createdAtMs,
+                                qint64 expiresAtMs);
+    /// results: [{ questionId, status, answer }]，按题更新提问卡/结果行
+    void agentQuestionResolved(const QString &requestId,
+                               const QVariantList &results,
+                               const QString &resolvedBy,
+                               qint64 ts);
+    void agentQuestionResolveFailed(const QString &requestId,
+                                    const QVariantList &results,
+                                    const QString &error);
+    /// 重连后补拉到的超时日志条目（每条已格式化为结果行）
+    void agentQuestionTimeoutLogReceived(const QString &sessionKey,
+                                         const QVariantList &entries);
 
     /// imaging_viewer 的 open/add：客户端据此自动打开阅片窗口
     void viewerOpenRequested(const QString &path, bool add);
@@ -789,7 +803,7 @@ private:
      */
     bool handleStructuredChatEvent(const QJsonObject &payload);
 
-    /// 工具事件出口：ask_user 转成提问事件，其余保持原样
+    /// 工具事件出口
     void emitToolCallEvent(const QString &toolName,
                            const QString &toolArgs,
                            const QString &toolCallId);
@@ -797,6 +811,24 @@ private:
                              const QString &content,
                              const QString &toolCallId,
                              bool isError);
+
+    // ── 原生 agent.question.* 协议内部处理 ──
+    void handleAgentQuestionRequested(const QJsonObject &payload);
+    void handleAgentQuestionResolved(const QJsonObject &payload);
+    void handleAgentQuestionResolveError(const QString &requestId, const QString &error);
+    void handleAgentQuestionLogResponse(const QString &requestId,
+                                        const QJsonObject &payload);
+    void flushPendingAgentQuestionResolves();
+    void syncPendingAgentQuestionsForCurrentSession();
+    void scheduleAgentQuestionExpiryTimer();
+    void processExpiredAgentQuestions();
+    QString activeAgentQuestionSessionKey() const;
+    bool agentQuestionMatchesCurrentSession(const QString &sessionKey) const;
+    QVariantList buildAgentQuestionCards(const QString &requestId,
+                                         const QJsonArray &questions,
+                                         const QString &sessionKey,
+                                         qint64 createdAtMs,
+                                         qint64 expiresAtMs) const;
 
     /**
      * @brief 处理入站响应帧（type: "res"）
@@ -1284,6 +1316,31 @@ private:
     QString m_agentsDefaultWorkspace;             ///< agents.defaults.workspace
 
     QHash<QString, QStringList> m_agentSubagentsById;
+
+    // ── 原生 agent.question.* 协议状态 ──
+    struct PendingAgentQuestion
+    {
+        QString id;
+        QString sessionKey;
+        QString agentId;
+        qint64 createdAtMs = 0;
+        qint64 expiresAtMs = 0;
+        QJsonArray questions;
+        QHash<int, QJsonObject> answers; ///< questionIndex -> wire answer
+        bool resolveSent = false;
+    };
+    QHash<QString, PendingAgentQuestion> m_pendingAgentQuestions; ///< requestId -> pending
+    QHash<QString, QString> m_agentQuestionCardRequest; ///< cardId -> requestId
+    QHash<QString, int> m_agentQuestionCardIndex;       ///< cardId -> questionIndex
+    QHash<QString, QString> m_agentQuestionResolveReqIds; ///< resolve reqId -> requestId
+    QHash<QString, QString> m_agentQuestionLogReqSessions; ///< log.get reqId -> sessionKey
+    QHash<QString, qint64> m_agentQuestionLogReqStartedMs; ///< log.get reqId -> started ms
+    QHash<QString, qint64> m_agentQuestionLogLastQueryMs;  ///< sessionKey -> last query ms
+    QHash<QString, int> m_agentQuestionLogEmptyRetries;    ///< sessionKey -> 空结果重试次数
+    QSet<QString> m_seenAgentQuestionLogIds;               ///< sessionKey|entryId 去重
+    QSet<QString> m_resolvedAgentQuestionTimeoutKeys;      ///< sessionKey|requestId 已由事件展示过的超时
+    QTimer m_agentQuestionExpiryTimer;
+    QTimer m_agentQuestionLogRefreshTimer;
 
     /// Direct WebSocket reconnect that intentionally bypasses local service recovery.
     void scheduleAutoReconnectConnect(const QString &url, int delayMs);

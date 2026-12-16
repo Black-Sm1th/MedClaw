@@ -38,142 +38,6 @@ static QString chatDisplayContent(const QString &content)
     return display.trimmed();
 }
 
-static bool parseAskUserArgs(const QString &argsJson,
-                             QString *question,
-                             QVariantList *options,
-                             bool *multi,
-                             bool *allowText,
-                             QString *header)
-{
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(argsJson.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject())
-        return false;
-
-    QJsonObject object = document.object();
-    const QJsonArray grouped = object.value(QStringLiteral("questions")).toArray();
-    if (!grouped.isEmpty()) {
-        // 第一版只渲染分组里的第一个问题；其余问题仍会由 ask_user 工具
-        // 一次性收齐答案，这里保证卡片至少能显示并提交。
-        object = grouped.at(0).toObject();
-    }
-
-    const QString text = object.value(QStringLiteral("question")).toString().trimmed();
-    if (text.isEmpty())
-        return false;
-    if (question)
-        *question = text;
-    if (header)
-        *header = object.value(QStringLiteral("header")).toString().trimmed();
-    if (multi)
-        *multi = object.value(QStringLiteral("multi")).toBool(false);
-    if (allowText)
-        *allowText = object.value(QStringLiteral("allow_text")).toBool(true);
-    if (options) {
-        options->clear();
-        const QJsonArray rawOptions = object.value(QStringLiteral("options")).toArray();
-        for (const QJsonValue &value : rawOptions) {
-            QVariantMap option;
-            if (value.isString()) {
-                const QString label = value.toString().trimmed();
-                if (label.isEmpty())
-                    continue;
-                option.insert(QStringLiteral("label"), label);
-            } else if (value.isObject()) {
-                const QJsonObject entry = value.toObject();
-                const QString label =
-                    entry.value(QStringLiteral("label")).toString().trimmed();
-                if (label.isEmpty())
-                    continue;
-                option.insert(QStringLiteral("label"), label);
-                const QString description =
-                    entry.value(QStringLiteral("description")).toString().trimmed();
-                if (!description.isEmpty())
-                    option.insert(QStringLiteral("description"), description);
-                if (entry.value(QStringLiteral("recommended")).toBool(false))
-                    option.insert(QStringLiteral("recommended"), true);
-            } else {
-                continue;
-            }
-            options->append(option);
-        }
-    }
-    return true;
-}
-
-static QString formatQuestionAnswer(const QJsonValue &value)
-{
-    if (value.isString())
-        return value.toString();
-    if (value.isArray()) {
-        QStringList parts;
-        for (const QJsonValue &entry : value.toArray()) {
-            const QString text = entry.isString() ? entry.toString() : formatQuestionAnswer(entry);
-            if (!text.isEmpty())
-                parts.append(text);
-        }
-        return parts.join(QStringLiteral("、"));
-    }
-    if (value.isObject()) {
-        QStringList parts;
-        const QJsonObject object = value.toObject();
-        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-            const QString text = formatQuestionAnswer(it.value());
-            if (!text.isEmpty())
-                parts.append(QStringLiteral("%1: %2").arg(it.key(), text));
-        }
-        return parts.join(QStringLiteral("；"));
-    }
-    if (value.isNull() || value.isUndefined())
-        return QString();
-    return value.toVariant().toString();
-}
-
-// ask_user 也可能根本没跑到插件就被工具参数校验拦下，工具结果是一段纯文本，
-// 例如 "Validation failed for tool \"ask_user\": - options: must be array"。
-// 这种结果不是用户的回答：按 answered 显示成「已回答」会让人以为自己的选择被采纳了。
-static QString questionErrorText(const QString &content)
-{
-    const QString trimmed = content.trimmed();
-    const int newline = trimmed.indexOf(QLatin1Char('\n'));
-    QString first = newline >= 0 ? trimmed.left(newline) : trimmed;
-    first = first.trimmed();
-    if (first.size() > 160)
-        first = first.left(160) + QStringLiteral("…");
-    return first;
-}
-
-static void applyQuestionResultContent(const QString &content, QString *status, QString *answer)
-{
-    QString parsedStatus = QStringLiteral("answered");
-    QString parsedAnswer = content;
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(content.toUtf8(), &parseError);
-    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
-        const QJsonObject object = document.object();
-        const QString reported = object.value(QStringLiteral("status")).toString();
-        if (!reported.isEmpty())
-            parsedStatus = reported;
-        parsedAnswer = formatQuestionAnswer(object.value(QStringLiteral("answer")));
-    } else {
-        // 没走完提问流程：既不是 answered，也不是用户主动跳过。
-        parsedStatus = QStringLiteral("invalid");
-        parsedAnswer = questionErrorText(content);
-    }
-    if (parsedStatus == QLatin1String("skipped") && parsedAnswer.isEmpty())
-        parsedAnswer = QStringLiteral("已跳过");
-    if (parsedStatus == QLatin1String("timeout") && parsedAnswer.isEmpty())
-        parsedAnswer = QStringLiteral("等待超时");
-    if (parsedStatus == QLatin1String("aborted") && parsedAnswer.isEmpty())
-        parsedAnswer = QStringLiteral("已取消");
-    if (parsedAnswer.isEmpty())
-        parsedAnswer = content;
-    if (status)
-        *status = parsedStatus;
-    if (answer)
-        *answer = parsedAnswer;
-}
-
 ChatModel::ChatModel(QObject *parent)
     : QAbstractListModel(parent)
 {
@@ -253,6 +117,14 @@ QVariant ChatModel::data(const QModelIndex &index, int role) const
         return msg.questionStatus;
     case QuestionAnswerRole:
         return msg.questionAnswer;
+    case QuestionRequestIdRole:
+        return msg.questionRequestId;
+    case QuestionIndexRole:
+        return msg.questionIndex;
+    case QuestionSessionKeyRole:
+        return msg.questionSessionKey;
+    case QuestionExpiresAtMsRole:
+        return msg.questionExpiresAtMs;
     }
     return QVariant();
 }
@@ -280,7 +152,11 @@ QHash<int, QByteArray> ChatModel::roleNames() const
             {QuestionMultiRole, "questionMulti"},
             {QuestionAllowTextRole, "questionAllowText"},
             {QuestionStatusRole, "questionStatus"},
-            {QuestionAnswerRole, "questionAnswer"}};
+            {QuestionAnswerRole, "questionAnswer"},
+            {QuestionRequestIdRole, "questionRequestId"},
+            {QuestionIndexRole, "questionIndex"},
+            {QuestionSessionKeyRole, "questionSessionKey"},
+            {QuestionExpiresAtMsRole, "questionExpiresAtMs"}};
 }
 
 // ── 文本消息 ─────────────────────────────────────────────────────────
@@ -620,6 +496,33 @@ void ChatModel::addQuestion(const QString &toolCallId,
                             bool allowText,
                             const QString &header)
 {
+    addQuestionWithMeta(toolCallId,
+                        question,
+                        options,
+                        multi,
+                        allowText,
+                        header,
+                        QString(),
+                        0,
+                        QString(),
+                        0,
+                        QStringLiteral("pending"),
+                        QString());
+}
+
+void ChatModel::addQuestionWithMeta(const QString &questionId,
+                                    const QString &question,
+                                    const QVariantList &options,
+                                    bool multi,
+                                    bool allowText,
+                                    const QString &header,
+                                    const QString &requestId,
+                                    int questionIndex,
+                                    const QString &sessionKey,
+                                    qint64 expiresAtMs,
+                                    const QString &status,
+                                    const QString &answer)
+{
     // 提问卡也是过程的一部分：它前面的助手文本属于中间说明，不当作最终回答。
     for (int i = m_messages.count() - 1; i >= 0; --i) {
         const ChatMessage &m = m_messages[i];
@@ -642,13 +545,18 @@ void ChatModel::addQuestion(const QString &toolCallId,
     msg.role = QStringLiteral("assistant");
     msg.timestamp = QDateTime::currentDateTime();
     msg.msgType = QStringLiteral("question");
-    msg.questionId = toolCallId;
+    msg.questionId = questionId;
     msg.questionText = question;
     msg.questionHeader = header;
     msg.questionOptions = options;
     msg.questionMulti = multi;
     msg.questionAllowText = allowText;
-    msg.questionStatus = QStringLiteral("pending");
+    msg.questionStatus = status.isEmpty() ? QStringLiteral("pending") : status;
+    msg.questionAnswer = answer;
+    msg.questionRequestId = requestId;
+    msg.questionIndex = questionIndex;
+    msg.questionSessionKey = sessionKey;
+    msg.questionExpiresAtMs = expiresAtMs;
     msg.isError = false;
     m_messages.append(msg);
     endInsertRows();
@@ -671,15 +579,6 @@ void ChatModel::resolveQuestion(const QString &toolCallId,
         emit messagePayloadChanged();
         return;
     }
-}
-
-void ChatModel::resolveQuestionFromContent(const QString &toolCallId,
-                                           const QString &content)
-{
-    QString status;
-    QString answer;
-    applyQuestionResultContent(content, &status, &answer);
-    resolveQuestion(toolCallId, status, answer);
 }
 
 QVariantList ChatModel::messages() const
@@ -710,6 +609,10 @@ QVariantList ChatModel::messages() const
         item.insert(QStringLiteral("questionAllowText"), msg.questionAllowText);
         item.insert(QStringLiteral("questionStatus"), msg.questionStatus);
         item.insert(QStringLiteral("questionAnswer"), msg.questionAnswer);
+        item.insert(QStringLiteral("questionRequestId"), msg.questionRequestId);
+        item.insert(QStringLiteral("questionIndex"), msg.questionIndex);
+        item.insert(QStringLiteral("questionSessionKey"), msg.questionSessionKey);
+        item.insert(QStringLiteral("questionExpiresAtMs"), msg.questionExpiresAtMs);
         out.append(item);
     }
     return out;
@@ -732,6 +635,10 @@ QVariantList ChatModel::pendingQuestions() const
         item.insert(QStringLiteral("questionMulti"), msg.questionMulti);
         item.insert(QStringLiteral("questionAllowText"), msg.questionAllowText);
         item.insert(QStringLiteral("questionStatus"), msg.questionStatus);
+        item.insert(QStringLiteral("questionRequestId"), msg.questionRequestId);
+        item.insert(QStringLiteral("questionIndex"), msg.questionIndex);
+        item.insert(QStringLiteral("questionSessionKey"), msg.questionSessionKey);
+        item.insert(QStringLiteral("questionExpiresAtMs"), msg.questionExpiresAtMs);
         out.append(item);
     }
     return out;
@@ -987,48 +894,6 @@ void ChatModel::loadHistory(const QVariantList &messages)
         const QString mtype = m.value(QStringLiteral("msgType")).toString();
 
         if (mtype == QLatin1String("toolCall")) {
-            const QString toolName = m.value(QStringLiteral("toolName")).toString();
-            const QString toolCallId = m.value(QStringLiteral("toolCallId")).toString();
-            if (toolName == QLatin1String("ask_user")) {
-                QString question;
-                QString header;
-                QVariantList options;
-                bool multi = false;
-                bool allowText = true;
-                if (parseAskUserArgs(m.value(QStringLiteral("toolArgs")).toString(), &question,
-                                     &options, &multi, &allowText, &header)) {
-                    for (int i = m_messages.count() - 1; i >= 0; --i) {
-                        const ChatMessage &prev = m_messages[i];
-                        if (prev.msgType == QStringLiteral("toolCall")
-                            || prev.msgType == QStringLiteral("toolResult")
-                            || prev.msgType == QStringLiteral("question")) {
-                            continue;
-                        }
-                        if (prev.msgType == QStringLiteral("text")
-                            && prev.role == QStringLiteral("assistant")
-                            && !prev.isIntermediate) {
-                            m_messages[i].isIntermediate = true;
-                        }
-                        break;
-                    }
-
-                    ChatMessage questionMsg;
-                    questionMsg.role = QStringLiteral("assistant");
-                    questionMsg.timestamp = QDateTime::currentDateTime();
-                    questionMsg.msgType = QStringLiteral("question");
-                    questionMsg.questionId = toolCallId;
-                    questionMsg.questionText = question;
-                    questionMsg.questionHeader = header;
-                    questionMsg.questionOptions = options;
-                    questionMsg.questionMulti = multi;
-                    questionMsg.questionAllowText = allowText;
-                    questionMsg.questionStatus = QStringLiteral("pending");
-                    questionMsg.isError = false;
-                    m_messages.append(questionMsg);
-                    continue;
-                }
-            }
-
             for (int i = m_messages.count() - 1; i >= 0; --i) {
                 const ChatMessage &prev = m_messages[i];
                 if (prev.msgType == QStringLiteral("toolCall")
@@ -1059,25 +924,6 @@ void ChatModel::loadHistory(const QVariantList &messages)
             const QString toolCallId = m.value(QStringLiteral("toolCallId")).toString();
             const QString toolName = m.value(QStringLiteral("toolName")).toString();
             const QString content = m.value(QStringLiteral("content")).toString();
-
-            if (toolName == QLatin1String("ask_user")) {
-                bool mergedQuestion = false;
-                for (int i = m_messages.count() - 1; i >= 0; --i) {
-                    if (m_messages[i].msgType != QStringLiteral("question")
-                        || m_messages[i].questionId != toolCallId) {
-                        continue;
-                    }
-                    QString status;
-                    QString answer;
-                    applyQuestionResultContent(content, &status, &answer);
-                    m_messages[i].questionStatus = status;
-                    m_messages[i].questionAnswer = answer;
-                    mergedQuestion = true;
-                    break;
-                }
-                if (mergedQuestion)
-                    continue;
-            }
 
             bool merged = false;
             for (int i = m_messages.count() - 1; i >= 0; --i) {
