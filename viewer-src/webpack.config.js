@@ -26,7 +26,11 @@ module.exports = (env, argv) => {
     },
     module: {
       rules: [
-        { test: /\.css$/, use: ['style-loader', 'css-loader'] },
+        // Share the same self-contained stylesheet between the HTML head and SDK.
+        { test: /\.css$/, oneOf: [
+          { include: path.resolve(__dirname, 'src/style.css'), type: 'asset/source' },
+          { use: ['style-loader', 'css-loader'] },
+        ] },
         { test: /\.wasm$/, type: 'asset/resource' },
       ],
     },
@@ -48,6 +52,11 @@ module.exports = (env, argv) => {
           {
             from: 'node_modules/@cornerstonejs/dicom-image-loader/dist/esm/codecs',
             to: 'workers/codecs',
+          },
+          {
+            // 自有 2D / 3D 缩略图，生成方式见 tests/render-viewer-thumbnails.py
+            from: 'assets/presets',
+            to: 'presets',
           },
         ],
       }),
