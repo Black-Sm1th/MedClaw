@@ -197,8 +197,11 @@
       var editor = document.getElementById('editor');
       var savedRange = null;
       var configured = false;
+      var drafts = new Map();
+      var draftRevision = 0;
 
       function emit(payload) {
+        payload.draftRevision = draftRevision;
         console.log('MEDCLAW_COMPOSER:' + JSON.stringify(payload));
       }
 
@@ -334,6 +337,23 @@
       function setPlainText(value) {
         editor.textContent = String(value || '');
         placeCaretAtEnd();
+        reportState();
+      }
+
+      // 直接暂存编辑器节点，避免把附件和它周围的文字拼成普通路径。
+      function switchDraft(previousKey, nextKey, revision, clearAll) {
+        draftRevision = revision;
+        if (clearAll) {
+          drafts.clear();
+        } else if (previousKey && editor.hasChildNodes()) {
+          var draft = document.createDocumentFragment();
+          while (editor.firstChild) draft.appendChild(editor.firstChild);
+          drafts.set(previousKey, draft);
+        }
+        editor.replaceChildren(drafts.get(nextKey) || document.createDocumentFragment());
+        drafts.delete(nextKey);
+        savedRange = null;
+        if (document.activeElement === editor) placeCaretAtEnd();
         reportState();
       }
 
@@ -573,7 +593,8 @@
           if (theme === 'dark') { el.setAttribute('data-theme', 'dark'); }
           else { el.removeAttribute('data-theme'); }
         },
-        configure: function (text, placeholder, readOnly) {
+        configure: function (text, placeholder, readOnly, revision) {
+          draftRevision = revision || 0;
           setPlaceholder(placeholder);
           setReadOnly(readOnly);
           if (!configured) {
@@ -582,6 +603,7 @@
           }
         },
         setPlainText: setPlainText,
+        switchDraft: switchDraft,
         setReadOnly: setReadOnly,
         setPlaceholder: setPlaceholder,
         insertFile: insertFile,

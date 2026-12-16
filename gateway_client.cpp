@@ -1357,6 +1357,7 @@ void GatewayClient::setTaskSessionUserId(const QString &userId)
     m_chatRunningSessionKeys.clear();
     setChatRunning(false);
     clearActiveAgentContext();
+    emit taskSessionUserChanged();
     loadTaskSessionListFromDb();
     loadCronJobOwnershipFromDb();
 }
@@ -2226,37 +2227,35 @@ bool GatewayClient::initTaskSessionDb()
 
 void GatewayClient::rememberCurrentSessionInputFiles(const QVariantList &files)
 {
-    QString sessionKey = m_currentTaskSessionKey.trimmed();
-    if (sessionKey.isEmpty())
-        sessionKey = m_currentViewSessionKey.trimmed();
-    if (sessionKey.isEmpty())
-        sessionKey = m_session.currentSessionKey().trimmed();
-    if (sessionKey.isEmpty() || m_taskSessionUserId.isEmpty()
-            || !initTaskSessionDb() || files.isEmpty()) {
-        return;
-    }
+    if (!files.isEmpty())
+        replaceCurrentSessionInputFiles(currentSessionInputFiles() + files);
+}
 
-    QVariantList merged = currentSessionInputFiles();
+bool GatewayClient::replaceCurrentSessionInputFiles(const QVariantList &files)
+{
+    const QString sessionKey = currentUiSessionKey();
+    if (sessionKey.isEmpty() || m_taskSessionUserId.isEmpty() || !initTaskSessionDb())
+        return false;
+
+    QVariantList merged;
     QSet<QString> seen;
-    for (const QVariant &value : merged) {
-        const QString path = QDir::cleanPath(
-            value.toMap().value(QStringLiteral("path")).toString());
-        if (!path.isEmpty())
-            seen.insert(path.toLower());
-    }
     for (const QVariant &value : files) {
         QVariantMap file = value.toMap();
         QString path = file.value(QStringLiteral("path")).toString().trimmed();
         if (path.isEmpty())
             path = file.value(QStringLiteral("fileUrl")).toString().trimmed();
-        if (path.startsWith(QStringLiteral("file://")))
+        if (path.startsWith(QStringLiteral("file:"), Qt::CaseInsensitive))
             path = QUrl(path).toLocalFile();
+        if (path.isEmpty())
+            continue;
         path = QDir::cleanPath(path);
         const QString key = path.toLower();
-        if (path.isEmpty() || seen.contains(key))
+        if (seen.contains(key))
             continue;
         seen.insert(key);
         file.insert(QStringLiteral("path"), path);
+        if (!file.contains(QStringLiteral("folder")))
+            file.insert(QStringLiteral("folder"), file.value(QStringLiteral("isDir")).toBool());
         if (file.value(QStringLiteral("name")).toString().isEmpty())
             file.insert(QStringLiteral("name"), QFileInfo(path).fileName());
         if (!file.contains(QStringLiteral("extension")))
@@ -2273,18 +2272,17 @@ void GatewayClient::rememberCurrentSessionInputFiles(const QVariantList &files)
     q.addBindValue(QString::fromUtf8(
         QJsonDocument::fromVariant(merged).toJson(QJsonDocument::Compact)));
     q.addBindValue(QDateTime::currentMSecsSinceEpoch());
-    if (!q.exec())
+    if (!q.exec()) {
         qWarning().noquote() << "[TaskSessionDb] save input files failed:"
                              << q.lastError().text();
+        return false;
+    }
+    return true;
 }
 
 QVariantList GatewayClient::currentSessionInputFiles()
 {
-    QString sessionKey = m_currentViewSessionKey.trimmed();
-    if (sessionKey.isEmpty())
-        sessionKey = m_currentTaskSessionKey.trimmed();
-    if (sessionKey.isEmpty())
-        sessionKey = m_session.currentSessionKey().trimmed();
+    const QString sessionKey = currentUiSessionKey();
     if (sessionKey.isEmpty() || m_taskSessionUserId.isEmpty()
             || !initTaskSessionDb()) {
         return QVariantList();
@@ -2303,6 +2301,18 @@ QVariantList GatewayClient::currentSessionInputFiles()
 
 void GatewayClient::rememberInputFilesFromHistory(const QVariantList &history)
 {
+    // 仅为没有本地记录的旧会话回填。已有记录（包括 []）以用户编辑后的列表为准。
+    const QString key = currentUiSessionKey();
+    if (history.isEmpty() || key.isEmpty() || m_taskSessionUserId.isEmpty() || !initTaskSessionDb())
+        return;
+    QSqlQuery existing(m_taskSessionDb);
+    existing.prepare(QStringLiteral(
+        "SELECT 1 FROM task_session_input_files WHERE user_id=? AND session_id=?"));
+    existing.addBindValue(m_taskSessionUserId);
+    existing.addBindValue(key);
+    if (!existing.exec() || existing.next())
+        return;
+
     static const QRegularExpression quotedLocalPath(QStringLiteral(
         R"re("((?:[A-Za-z]:[\\/]|\\\\|/)[^"\r\n]+)")re"));
     QVariantList files;
@@ -2318,6 +2328,8 @@ void GatewayClient::rememberInputFilesFromHistory(const QVariantList &history)
             if (path.isEmpty())
                 continue;
             const QFileInfo info(path);
+            if (!info.exists())
+                continue;
             QVariantMap file;
             file.insert(QStringLiteral("name"), info.fileName().isEmpty() ? path : info.fileName());
             file.insert(QStringLiteral("path"), path);
@@ -2326,7 +2338,8 @@ void GatewayClient::rememberInputFilesFromHistory(const QVariantList &history)
             files.append(file);
         }
     }
-    rememberCurrentSessionInputFiles(files);
+    if (!files.isEmpty())
+        replaceCurrentSessionInputFiles(files);
 }
 
 void GatewayClient::persistSessionArtifacts(const QString &sessionKey,

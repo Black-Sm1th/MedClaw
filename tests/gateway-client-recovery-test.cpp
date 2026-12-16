@@ -19,6 +19,7 @@ class GatewayClientRecoveryTest : public QObject
 
 private:
     QTemporaryDir m_temp;
+    const QString m_originalDirectory = QDir::currentPath();
     QString m_scriptPath;
 
     static QString urlFor(quint16 port)
@@ -82,6 +83,51 @@ private slots:
         QVERIFY(installRoot.cdUp());
         m_scriptPath = installRoot.filePath(QStringLiteral("tools/start-backend.ps1"));
         QVERIFY2(!QFile::exists(m_scriptPath), "The test must not overwrite an existing script");
+    }
+
+    void sessionInputFilesSurviveReopenAndRemoval()
+    {
+        const QString folder = m_temp.filePath(QStringLiteral("inputs 目录"));
+        QVERIFY(QDir().mkpath(folder));
+        const QString path = m_temp.filePath(QStringLiteral("image 1.nii"));
+        QFile input(path);
+        QVERIFY(input.open(QIODevice::WriteOnly));
+        input.close();
+        const QVariantMap file{{"fileUrl", QUrl::fromLocalFile(path).toString()}};
+        const QVariantMap dir{{"path", folder}, {"isDir", true}};
+        const QVariantList history{QVariantMap{{"role", "user"},
+                                               {"content", QStringLiteral("\"%1\"").arg(path)}}};
+        {
+            GatewayClient client;
+            client.setTaskSessionUserId("alice");
+            QVERIFY(!client.replaceCurrentSessionInputFiles({dir}));
+            client.setCurrentSessionKey("task:A");
+            QVERIFY(client.replaceCurrentSessionInputFiles({dir, file, QVariantMap{{"path", path}}}));
+            client.setCurrentSessionKey("task:B");
+            QVERIFY(client.currentSessionInputFiles().isEmpty());
+            client.rememberInputFilesFromHistory(history);
+            QCOMPARE(client.currentSessionInputFiles().size(), 1);
+            QVERIFY(client.replaceCurrentSessionInputFiles({}));
+        }
+        QSqlDatabase::removeDatabase(QStringLiteral("medclaw_task_sessions"));
+        GatewayClient reopened;
+        reopened.setTaskSessionUserId("alice");
+        reopened.setCurrentSessionKey("task:A");
+        const QVariantList saved = reopened.currentSessionInputFiles();
+        QCOMPARE(saved.size(), 2);
+        QCOMPARE(saved[0].toMap().value("path").toString(), folder);
+        QVERIFY(saved[0].toMap().value("folder").toBool());
+        QCOMPARE(saved[1].toMap().value("path").toString(), path);
+        QVERIFY(reopened.replaceCurrentSessionInputFiles({dir}));
+        reopened.rememberInputFilesFromHistory(history);
+        QCOMPARE(reopened.currentSessionInputFiles().size(), 1);
+        reopened.setCurrentSessionKey("task:B");
+        reopened.rememberInputFilesFromHistory(history);
+        QVERIFY(reopened.currentSessionInputFiles().isEmpty());
+        reopened.setTaskSessionUserId("bob");
+        reopened.setCurrentSessionKey("task:A");
+        QVERIFY(reopened.currentSessionInputFiles().isEmpty());
+        QVERIFY(QFileInfo::exists(path));
     }
 
     void runningGatewayConnectsWithoutRecoveryScript()
@@ -306,6 +352,8 @@ private slots:
 
     void cleanupTestCase()
     {
+        QSqlDatabase::removeDatabase(QStringLiteral("medclaw_task_sessions"));
+        QVERIFY(QDir::setCurrent(m_originalDirectory));
         if (QFile::exists(m_scriptPath))
             QVERIFY(QFile::remove(m_scriptPath));
         QDir toolsDir(QFileInfo(m_scriptPath).absolutePath());

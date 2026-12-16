@@ -26,6 +26,9 @@ Item {
     property string pageUrl: "qrc:/web/file-tree.html"
     /// 页面还没加载完时先记下来，加载完成后再送过去
     property var pendingPaths: []
+    property int rootCount: 0
+    // 清空根目录即切断与旧树的关联，忽略 WebEngine 排队中的旧事件。
+    property int treeRevision: 1
     property bool pageReady: false
     // 面板只是被切走（不是整个工作区关掉）时，别卸载 WebEngine：
     // 每次重建都会重新加载 file-tree.html，切 tab 时就是那一下白闪。
@@ -88,20 +91,24 @@ Item {
         }
         // 空数组是"清空"的意思（切换会话时根目录会变成空），不能当成没调用，
         // 否则页面会一直留着上一个会话的目录，看起来像两个状态叠在一起。
+        if (!list.length)
+            ++treeRevision
+        pendingArtifacts = []
         pendingPaths = list
         if (pageReady)
             pushPaths()
+        else
+            rootCount = list.length
     }
 
     /// 产物树：直接给「文件夹 → 文件」的分组，页面按文件夹形式渲染
     property var pendingArtifacts: []
 
     function openArtifacts(groups) {
+        pendingPaths = []
         pendingArtifacts = groups || []
         if (pageReady)
             pushArtifacts()
-        else
-            pendingPaths = []
     }
 
     function pushArtifacts() {
@@ -118,9 +125,10 @@ Item {
         // 空列表也要推，页面据此清根目录并通知宿主勾选已清空
         var described = pendingPaths.length > 0
                 ? fileTreeProvider.describeAll(pendingPaths) : []
+        rootCount = described.length
         treeLoader.item.runJavaScript(
                     "window.__fileTree && window.__fileTree.setHostPaths("
-                    + JSON.stringify(described) + ");")
+                    + JSON.stringify(described) + "," + treeRevision + ");")
     }
 
     // 注意：这里不要写 anchors.fill: parent —— 组件自身再锚一次会覆盖调用方设置的
@@ -147,7 +155,7 @@ Item {
     FolderDialog {
         id: folderDialog
         title: "选择要浏览的文件夹"
-        onAccepted: root.openPaths([selectedFolder.toString()])
+        onAccepted: root.dropPaths([selectedFolder.toString()])
     }
 
     Loader {
@@ -155,6 +163,12 @@ Item {
         anchors.fill: parent
         // 面板露出来、或者整个工作区还开着（keepAlive）就保持 WebEngine 不卸载
         active: root.visible || root.keepAlive
+        onActiveChanged: {
+            if (!active) {
+                root.pageReady = false
+                ++root.treeRevision
+            }
+        }
         sourceComponent: WebEngineView {
             anchors.fill: parent
             backgroundColor: "transparent"
@@ -170,10 +184,10 @@ Item {
                 runJavaScript("window.__fileTree && window.__fileTree.setEmbedMode(true)")
                 root.pushTheme()
                 root.applyZoom()
-                if (root.pendingPaths && root.pendingPaths.length > 0)
-                    root.pushPaths()
-                else if (root.pendingArtifacts && root.pendingArtifacts.length > 0)
+                if (root.pendingArtifacts && root.pendingArtifacts.length > 0)
                     root.pushArtifacts()
+                else
+                    root.pushPaths()
                 root.fileTreeReady()
             }
 
@@ -187,6 +201,8 @@ Item {
                 } catch (error) {
                     return
                 }
+                if (payload.treeRevision !== undefined && payload.treeRevision !== root.treeRevision)
+                    return
                 if (payload.type === "openFile") {
                     root.fileSelected(String(payload.path || ""))
                 } else if (payload.type === "checkDebug") {
