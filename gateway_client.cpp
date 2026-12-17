@@ -468,10 +468,7 @@ QString wrapMessageWithWorkspacePolicy(const QString &message, const QString &ou
     return QStringLiteral(
                "<workspace-policy>\n"
                "本次任务产物目录（绝对路径）：%1\n"
-               "spawn 时必须把 IDENTITY 模板里的每一个 <workspace> 替换成上面这条绝对路径，"
-               "例如输出目录写成 %1\\imaging\\<case_id>\\01_data。\n"
-               "禁止写到 ~/.openclaw/workspace、workspace-imaging-orchestrator、"
-               "workspace-imaging-*-agent，或任何相对路径 imaging/。\n"
+               "spawn 时把 IDENTITY 模板里的 <workspace> 替换为该路径。\n"
                "</workspace-policy>\n\n%2")
         .arg(dir, message);
 }
@@ -2498,8 +2495,10 @@ QVariantList GatewayClient::restoreSessionArtifacts(const QString &sessionKey,
         return restored;
     }
     if (!pendingLatestArtifacts.isEmpty()) {
-        int pendingIndex = pendingLatestArtifacts.size() - 1;
-        for (int i = restored.size() - 1; i >= 0 && pendingIndex >= 0; --i) {
+        // pendingLatest 只是「产物已检测到、但对应 assistant 消息尚未落进历史」时的
+        // 兜底，只能补给最新那条真实 assistant 文本。不能从后往前逐条补给更早的
+        // 消息：最新消息若已由 hash 记录拿到产物，后面的旧消息就会被错挂上一轮的产物。
+        for (int i = restored.size() - 1; i >= 0; --i) {
             QVariantMap message = restored.at(i).toMap();
             if (message.value(QStringLiteral("role")).toString() != QLatin1String("assistant")
                 || message.value(QStringLiteral("msgType"), QStringLiteral("text")).toString()
@@ -2511,11 +2510,14 @@ QVariantList GatewayClient::restoreSessionArtifacts(const QString &sessionKey,
             if (message.value(QStringLiteral("content")).toString().trimmed()
                     .compare(QStringLiteral("compaction"), Qt::CaseInsensitive) == 0)
                 continue;
-            if (!message.value(QStringLiteral("artifacts")).toList().isEmpty())
+            if (message.value(QStringLiteral("content")).toString().trimmed().isEmpty())
                 continue;
-            message.insert(QStringLiteral("artifacts"),
-                           pendingLatestArtifacts.at(pendingIndex--));
-            restored[i] = message;
+            if (message.value(QStringLiteral("artifacts")).toList().isEmpty()) {
+                message.insert(QStringLiteral("artifacts"),
+                               pendingLatestArtifacts.constLast());
+                restored[i] = message;
+            }
+            break;
         }
     }
     return restored;
@@ -3443,6 +3445,10 @@ void GatewayClient::updateTaskSessionRuntimeFromEvent(const QJsonObject &payload
                                  .toString().trimmed().toLower();
     const QString stream = payload.value(QStringLiteral("stream"))
                                .toString().trimmed().toLower();
+    // 上下文压缩是内部过程（stream=compaction），它的 phase=start/end 不是任务
+    // 开始/结束；误判会清掉运行态、把任务标 completed、提前收产物快照。
+    if (stream == QLatin1String("compaction"))
+        return;
     const bool isToolStream = stream == QLatin1String("tool");
     const QString state = payload.value(QStringLiteral("state"))
                               .toString().trimmed().toLower();

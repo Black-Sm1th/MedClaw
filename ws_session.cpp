@@ -571,6 +571,13 @@ WsEventResult WsSession::parseEvent(const QString &event, const QJsonObject &pay
     const QString dataType = data.value(QStringLiteral("type")).toString();
     const QString stream = payload.value(QStringLiteral("stream")).toString();
     const QString phase = data.value(QStringLiteral("phase")).toString();
+    // 上下文压缩（stream=compaction）也带 phase=start/end，但它是内部步骤，
+    // 不是一轮回复的开始/结束。当成生命周期会让运行态/流式态中途翻转、
+    // 产物挂到空行上，所以直接忽略（官方 Control UI 也是单独处理该流）。
+    if (stream == QLatin1String("compaction")) {
+        result.ignore = true;
+        return result;
+    }
     const bool isToolStream = (stream == QLatin1String("tool"));
 
     if (isToolStream && phase == QLatin1String("start")) {

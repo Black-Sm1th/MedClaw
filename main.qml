@@ -6153,30 +6153,21 @@ ApplicationWindow {
                     }
                     return null
                 }
-                // 学组只是「入口」：不改工具白名单，发送时把选中学组的能力清单注入任务上下文，
-                // 让模型按领域挑工具（与 <template-parameters> 用的是同一套做法）。
+                // 学组只是「入口」：不改工具白名单，发送时只注入选中的学组名，
+                // 工具交给模型按影像部位从工具清单里挑（不再重复列工具 id 和能力边界）。
                 function imagingDomainPromptBlock() {
                     var list = selectedImagingDomains || []
                     if (list.length === 0)
                         return ""
-                    var lines = []
+                    var names = []
                     for (var i = 0; i < list.length; i++) {
-                        var domain = imagingDomainByName(list[i])
-                        if (!domain)
-                            continue
-                        var ids = domain.toolIds || []
-                        lines.push("- " + domain.name + "（可用工具 " + ids.length + " 个"
-                                   + (ids.length > 0 ? "：" + ids.join("、") : "")
-                                   + "）\n  能力边界：" + (domain.note || ""))
+                        if (imagingDomainByName(list[i]))
+                            names.push(list[i])
                     }
-                    if (lines.length === 0)
+                    if (names.length === 0)
                         return ""
-                    // 多选时给一句路由约束，避免模型把腹部工具套到胸部片上
-                    var scopeNote = list.length > 1
-                            ? "\n注意：选了多个学组，按这例影像实际所属部位挑工具，不要跨部位混用。"
-                            : ""
-                    return "\n\n<imaging-domain>\n影像领域（用户已选）：\n"
-                            + lines.join("\n") + scopeNote + "\n</imaging-domain>"
+                    return "\n\n<imaging-domain>\n影像领域（用户已选）：" + names.join("、")
+                            + "\n按这例影像实际所属部位挑工具，不要跨部位混用。\n</imaging-domain>"
                 }
                 // 胶囊里最多显示 1 个学组 + 一个「+N」
                 readonly property var imagingPillChips: {
@@ -6188,65 +6179,43 @@ ApplicationWindow {
                         chips.push({ name: "+" + (list.length - 1), removable: false })
                     return chips
                 }
-                // 每个学组挂上「当前真的能调」的工具；note 连能力边界一起写，
-                // 避免卡片上的学组名被当成能力承诺（没有专属壳子的脑科研工具不列入）。
+                // 学组卡片数据（仅展示用；工具选择交给模型按影像部位判断）。
                 readonly property var imagingDomains: [
                     {
                         name: "神经学组",
                         image: "qrc:/images/imaging/domain-neuro.png",
                         imageDark: "qrc:/images/imaging/domain-neuro-dark.png",
-                        tilt: -3,
-                        note: "脑结构分区与体积、儿童脑肿瘤分割、去颅骨、BIDS 准备；暂无卒中/脑出血/白质病变",
-                        toolIds: ["imaging_nd_fastsurfer", "imaging_nd_petu", "imaging_nd_hdbet",
-                                  "imaging_nd_synthstrip", "imaging_bids_prepare",
-                                  "imaging_radiomics", "imaging_mask_qc"]
+                        tilt: -3
                     },
                     {
                         name: "头颈学组",
                         image: "qrc:/images/imaging/domain-headneck.png",
                         imageDark: "qrc:/images/imaging/domain-headneck-dark.png",
-                        tilt: 1,
-                        note: "甲状腺、腮腺、颌下腺、耳蜗、喉与口腔等结构可分割，另有全身器官分割与 CT 报告；颈部淋巴结、鼻窦、颞骨未覆盖",
-                        toolIds: ["imaging_nd_cads", "imaging_nd_totalsegmentator", "imaging_ct_report"]
+                        tilt: 1
                     },
                     {
                         name: "心胸学组",
                         image: "qrc:/images/imaging/domain-chest.png",
                         imageDark: "qrc:/images/imaging/domain-chest-dark.png",
-                        tilt: -2,
-                        note: "肺/气道/骨分割、肺结节与肺血管掩膜、逐根肋骨与心腔结构、胸部 CT 语言报告、胸片读取；无冠脉 CTA、肺气肿定量、Lung-RADS 随访",
-                        toolIds: ["imaging_seg_classic", "imaging_nd_lung_nodules",
-                                  "imaging_nd_lung_vessels", "imaging_nd_cads",
-                                  "imaging_nd_totalsegmentator",
-                                  "imaging_ct_report", "imaging_xray_io", "imaging_case"]
+                        tilt: -2
                     },
                     {
                         name: "腹部学组",
                         image: "qrc:/images/imaging/domain-abdomen.png",
                         imageDark: "qrc:/images/imaging/domain-abdomen-dark.png",
-                        tilt: 0,
-                        note: "腹部器官标签与疾病分数、肝病灶/肾囊肿掩膜、腹部器官细分结构、器官体积与组学报告、腹部 CT 报告；无肿瘤分期与肝硬化分级",
-                        toolIds: ["imaging_seg_radar", "imaging_nd_liver_lesions",
-                                  "imaging_nd_kidney_cysts", "imaging_nd_cads",
-                                  "imaging_nd_totalsegmentator",
-                                  "imaging_case", "imaging_radiomics", "imaging_ct_report"]
+                        tilt: 0
                     },
                     {
                         name: "骨肌学组",
                         image: "qrc:/images/imaging/domain-msk.png",
                         imageDark: "qrc:/images/imaging/domain-msk-dark.png",
-                        tilt: 2,
-                        note: "逐节椎体与逐根肋骨、四肢骨与髋周肌肉可分割，另有骨段结构清单与骨架形态；无骨折检测、关节软骨、骨密度",
-                        toolIds: ["imaging_seg_classic", "imaging_nd_cads",
-                                  "imaging_nd_totalsegmentator", "imaging_nd_skan"]
+                        tilt: 2
                     },
                     {
                         name: "乳腺学组",
                         image: "qrc:/images/imaging/domain-breast.png",
                         imageDark: "qrc:/images/imaging/domain-breast-dark.png",
-                        tilt: -4,
-                        note: "仅能读取 MG/X 线像素、调窗、读体位与侧别；无 BI-RADS、肿块钙化检测、腺体密度",
-                        toolIds: ["imaging_xray_io"]
+                        tilt: -4
                     }
                 ]
 
@@ -15409,8 +15378,11 @@ ApplicationWindow {
                                                         id: toolEnabledSwitch
                                                         anchors.fill: parent
                                                         toolChecked: modelData.enabled === true
-                                                        enabled: !toolCard.unavailableInCurrentBuild
-                                                                 && toolsSettingRec.canChangeTools
+                                                        // 公网/非桌面一体机环境下这类盒子工具不可用，
+                                                        // 但若配置里已是开启，仍允许关闭（只许关不许开）。
+                                                        enabled: toolsSettingRec.canChangeTools
+                                                                 && (!toolCard.unavailableInCurrentBuild
+                                                                     || modelData.enabled === true)
                                                         onChangeRequested: function(enabled) {
                                                             wsClient.setAgentToolEnabled(
                                                                 "main",

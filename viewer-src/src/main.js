@@ -1190,6 +1190,51 @@ function overlayCameraVector(value) {
   return Array.from(value).map((n) => Number(n).toFixed(3)).join(',');
 }
 
+// Cornerstone 的 planar Viewport 把首次解析时的画布尺寸缓存在
+// cachedCanvasDimensions 里（从 renderContext.vtk.canvas.clientWidth 取值）。
+// 新布局里刚启用/刚显示出来的视口在第一次 IMAGE_RENDERED 时画布可能还是
+// 默认的 300×150，canvasToWorld 会用错尺寸缓存出一套错误投影，而且要等到
+// 下一次 viewport.resize() 才清掉；镜头本身（getCamera）却是对的，所以
+// 覆盖层的签名看起来没变，Mask 会一直停在错位的位置（缩放/切布局后跑偏）。
+// 这里直接用 getCamera() 的镜头参数还原投影，和 Cornerstone 的
+// canvasToWorldPlanarViewState 同一套公式，不依赖那层缓存。
+function cameraToCanvasWorld(camera, cssX, cssY, cssWidth, cssHeight) {
+  const focal = camera?.focalPoint;
+  const viewUp = camera?.viewUp;
+  const normal = camera?.viewPlaneNormal;
+  if (!focal || !viewUp || !normal
+      || focal.length < 3 || viewUp.length < 3 || normal.length < 3) return null;
+  const safeW = Math.max(Number(cssWidth) || 0, 1);
+  const safeH = Math.max(Number(cssHeight) || 0, 1);
+  const normalize = (v) => {
+    const len = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0] / len, v[1] / len, v[2] / len];
+  };
+  const up = normalize(viewUp);
+  const n = normalize(normal);
+  let right = [
+    up[1] * n[2] - up[2] * n[1],
+    up[2] * n[0] - up[0] * n[2],
+    up[0] * n[1] - up[1] * n[0],
+  ];
+  const rightLen = Math.hypot(right[0], right[1], right[2]);
+  right = rightLen < 1e-6 ? [1, 0, 0] : right.map((v) => v / rightLen);
+  const parallelScale = Number(camera.parallelScale) > 0 ? Number(camera.parallelScale) : 1;
+  const worldHeight = parallelScale * 2;
+  const presentation = camera.presentationScale;
+  const scaleRatio = presentation && Number(presentation[0]) > 0 && Number(presentation[1]) > 0
+    ? Number(presentation[0]) / Number(presentation[1])
+    : 1;
+  const worldWidth = worldHeight * (safeW / safeH) / (scaleRatio || 1);
+  const xOffset = (cssX / safeW - 0.5) * worldWidth;
+  const yOffset = (0.5 - cssY / safeH) * worldHeight;
+  return [
+    focal[0] + right[0] * xOffset + up[0] * yOffset,
+    focal[1] + right[1] * xOffset + up[1] * yOffset,
+    focal[2] + right[2] * xOffset + up[2] * yOffset,
+  ];
+}
+
 /**
  * 覆盖层是否真的需要重画。窗宽窗位（VOI）变化不影响几何位置，
  * 但每次 VOI_MODIFIED 都会走到这里；没有这个签名，拖 W/L 时每帧都要
@@ -1207,6 +1252,11 @@ function overlaySignature(plane, canvas, viewport) {
     overlayColorSignature(),
     overlayCameraVector(camera.position),
     overlayCameraVector(camera.focalPoint),
+    overlayCameraVector(camera.viewUp),
+    overlayCameraVector(camera.viewPlaneNormal),
+    overlayCameraVector(camera.presentationScale),
+    camera.flipHorizontal ? '1' : '0',
+    camera.flipVertical ? '1' : '0',
     Number.isFinite(camera.parallelScale) ? camera.parallelScale.toFixed(4) : '',
   ].join('|');
 }
@@ -1290,20 +1340,23 @@ function sampleLabelId(i, j, k) {
 }
 
 function drawLabelmapOnViewport(ctx, canvas, viewport, colors) {
-  if (typeof viewport.canvasToWorld !== 'function') return;
   const width = canvas.width;
   const height = canvas.height;
   if (width < 2 || height < 2) return;
-  let tl;
-  let tr;
-  let bl;
+  let camera;
   try {
-    tl = viewport.canvasToWorld([0, 0]);
-    tr = viewport.canvasToWorld([(width - 1) * canvas.clientWidth / width, 0]);
-    bl = viewport.canvasToWorld([0, (height - 1) * canvas.clientHeight / height]);
+    camera = viewport.getCamera?.();
   } catch {
     return;
   }
+  if (!camera) return;
+  const cssWidth = canvas.clientWidth || width;
+  const cssHeight = canvas.clientHeight || height;
+  const maxCssX = (width - 1) * cssWidth / width;
+  const maxCssY = (height - 1) * cssHeight / height;
+  const tl = cameraToCanvasWorld(camera, 0, 0, cssWidth, cssHeight);
+  const tr = cameraToCanvasWorld(camera, maxCssX, 0, cssWidth, cssHeight);
+  const bl = cameraToCanvasWorld(camera, 0, maxCssY, cssWidth, cssHeight);
   if (!tl || !tr || !bl) return;
   const originIjk = worldToLabelIjk(tl, false);
   const rightIjk = worldToLabelIjk(tr, false);
@@ -4718,6 +4771,33 @@ function niftiSpatialFromHeader(header) {
   const direction = [1, 0, 0, 0, 1, 0, 0, 0, 1];
   const affine = header?.affine;
   if (Array.isArray(affine) && affine.length >= 3) {
+    // NIfTI affine/sform 是 RAS，Cornerstone 视口世界坐标是 LPS；
+    // 与 NIfTI 体数据加载器（rasToLps）保持同一套换算，否则标签图会把
+    // 世界坐标按镜像/转置解释，不同网格重采样和 2D 叠加都会错位。
+    let converted = null;
+    try {
+      converted = niftiToLps(header);
+    } catch {
+      converted = null;
+    }
+    if (converted) {
+      origin[0] = converted[12];
+      origin[1] = converted[13];
+      origin[2] = converted[14];
+      for (let axis = 0; axis < 3; axis += 1) {
+        const col = [
+          converted[axis * 4],
+          converted[axis * 4 + 1],
+          converted[axis * 4 + 2],
+        ];
+        const len = Math.hypot(col[0], col[1], col[2]) || 1;
+        direction[axis * 3] = col[0] / len;
+        direction[axis * 3 + 1] = col[1] / len;
+        direction[axis * 3 + 2] = col[2] / len;
+        if (len > 1e-6) pix[axis] = len;
+      }
+      return { pix, origin, direction };
+    }
     const row = (index) => (Array.isArray(affine[index]) ? affine[index] : []);
     origin[0] = Number(row(0)[3]) || 0;
     origin[1] = Number(row(1)[3]) || 0;
